@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_CONFIG } from './config.js';
 import { summarizeValidationReport, validateAndDedupeRows } from './validation.js';
-import { parseCsvTable } from './sheets-io.js';
+import { parseCsvTable, loadOutreachHistory } from './sheets-io.js';
 import { parseXlsxBuffer } from './xlsx-reader.js';
 import {
   loadGoogleSheet,
@@ -104,8 +104,10 @@ async function hasSavedBraveSession() {
   return false;
 }
 
-function buildValidatedPreview(rows, maxNoteLength = 200) {
-  const validated = validateAndDedupeRows(rows, { maxNoteLength });
+async function buildValidatedPreview(rows, maxNoteLength = 200, runsDir = DEFAULT_CONFIG.runsDir) {
+  const historyPath = path.join(runsDir, 'outreach-history.json');
+  const outreachHistory = await loadOutreachHistory(historyPath);
+  const validated = validateAndDedupeRows(rows, { maxNoteLength, outreachHistory });
   return {
     ...summarizeValidationReport(validated),
     rows: validated,
@@ -123,6 +125,7 @@ function applyResultToSheetRows(sheetState, result) {
     effectiveStatus &&
     effectiveStatus !== 'Error' &&
     effectiveStatus !== 'Needs Review' &&
+    effectiveStatus !== 'Manual Review Required' &&
     !result.deferred &&
     !result.skippedBeforeVisit
   ) {
@@ -136,8 +139,9 @@ function applyResultToSheetRows(sheetState, result) {
   }
   if (
     result.requestStatus &&
-    result.requestStatus !== 'Dry Run - Ready' &&
+    !String(result.requestStatus).startsWith('Dry Run -') &&
     result.requestStatus !== 'Needs Review' &&
+    result.requestStatus !== 'Manual Review Required' &&
     !result.deferred &&
     !result.skippedBeforeVisit
   ) {
@@ -145,17 +149,51 @@ function applyResultToSheetRows(sheetState, result) {
       target['Connection Request Status'] = result.requestStatus;
     }
   }
+  if (result.followUpStatus && !String(result.followUpStatus).startsWith('Dry Run -')) {
+    if ('Follow-up Status' in target) target['Follow-up Status'] = result.followUpStatus;
+  }
 }
 
-export function createAppServer({ port = PORT } = {}) {
+export function createAppServer({
+  port = PORT,
+  batchRunner = runOutreachBatch,
+  runsDir = DEFAULT_CONFIG.runsDir,
+} = {}) {
   const state = {
     sheet: null,
     running: false,
+    runStatus: 'idle',
+    paused: false,
+    pauseReason: null,
+    pendingApproval: null,
+    manualReview: null,
     authOpening: false,
     stopRequested: false,
     activeRowNumber: null,
     waitMessage: null,
     lastRun: null,
+  };
+
+  let pauseWaiter = null;
+  let approvalWaiter = null;
+  let manualReviewWaiter = null;
+
+  const resolveWaiters = (pauseOutcome = 'stop', approvalOutcome = 'stop') => {
+    if (pauseWaiter) {
+      const fn = pauseWaiter;
+      pauseWaiter = null;
+      fn(pauseOutcome);
+    }
+    if (manualReviewWaiter) {
+      const fn = manualReviewWaiter;
+      manualReviewWaiter = null;
+      fn(pauseOutcome);
+    }
+    if (approvalWaiter) {
+      const fn = approvalWaiter;
+      approvalWaiter = null;
+      fn(approvalOutcome);
+    }
   };
 
   const sseClients = new Set();
@@ -201,6 +239,11 @@ export function createAppServer({ port = PORT } = {}) {
         browserName,
         authOpening: state.authOpening,
         running: state.running,
+        runStatus: state.runStatus,
+        paused: state.paused,
+        pauseReason: state.pauseReason,
+        pendingApproval: state.pendingApproval,
+        manualReview: state.manualReview,
         activeRowNumber: state.activeRowNumber,
         waitMessage: state.waitMessage,
         sheet: state.sheet,
@@ -212,7 +255,7 @@ export function createAppServer({ port = PORT } = {}) {
     if (req.method === 'GET' && pathname === '/api/screenshot') {
       const target = reqUrl.searchParams.get('path') || '';
       const resolved = path.resolve(target);
-      const runsRoot = path.resolve(DEFAULT_CONFIG.runsDir);
+      const runsRoot = path.resolve(runsDir);
       const norm = (p) => (process.platform === 'win32' ? p.toLowerCase() : p);
       if (!norm(resolved).startsWith(norm(runsRoot + path.sep))) {
         sendJson(res, 403, { error: 'Forbidden screenshot path' });
@@ -234,9 +277,21 @@ export function createAppServer({ port = PORT } = {}) {
         return;
       }
       const body = await readJsonBody(req);
+      if (typeof body.url !== 'string' || !body.url.trim()) {
+        sendJson(res, 400, { error: 'Please provide a Google Sheet URL or ID.' });
+        return;
+      }
       const maxNoteLength = Number(body.maxNoteLength || 200);
-      const loaded = await loadGoogleSheet(body.url);
-      const preview = buildValidatedPreview(loaded.rows, maxNoteLength);
+      let loaded;
+      try {
+        loaded = await loadGoogleSheet(body.url);
+      } catch (err) {
+        if (/Invalid Google Sheet URL|Please provide a Google Sheet/i.test(err.message)) {
+          err.statusCode = 400;
+        }
+        throw err;
+      }
+      const preview = await buildValidatedPreview(loaded.rows, maxNoteLength, runsDir);
       state.sheet = {
         url: body.url,
         source: loaded.source,
@@ -259,7 +314,11 @@ export function createAppServer({ port = PORT } = {}) {
       const body = await readJsonBody(req);
       const maxNoteLength = Number(body.maxNoteLength || 200);
       const parsedTable = parseCsvTable(String(body.csvText || ''));
-      const preview = buildValidatedPreview(parsedTable.rows, maxNoteLength);
+      if (!parsedTable.rows.length) {
+        sendJson(res, 400, { error: 'No prospect rows found in CSV file.' });
+        return;
+      }
+      const preview = await buildValidatedPreview(parsedTable.rows, maxNoteLength, runsDir);
       state.sheet = {
         url: '',
         source: 'local-csv',
@@ -287,8 +346,14 @@ export function createAppServer({ port = PORT } = {}) {
       }
       const maxNoteLength = Number(body.maxNoteLength || 200);
       const buffer = Buffer.from(body.base64, 'base64');
-      const parsed = parseXlsxBuffer(buffer, { sheetName: body.sheetName || undefined });
-      const preview = buildValidatedPreview(parsed.rows, maxNoteLength);
+      let parsed;
+      try {
+        parsed = parseXlsxBuffer(buffer, { sheetName: body.sheetName || undefined });
+      } catch (err) {
+        err.statusCode = 400;
+        throw err;
+      }
+      const preview = await buildValidatedPreview(parsed.rows, maxNoteLength, runsDir);
       state.sheet = {
         url: '',
         source: 'local-xlsx',
@@ -359,29 +424,85 @@ export function createAppServer({ port = PORT } = {}) {
       const dryRun = body.dryRun !== false;
       const autoSync =
         Boolean(body.autoSync ?? !dryRun) && Boolean(state.sheet.spreadsheetId) && !state.sheet.readOnly;
-      const maxPerRun = Math.max(1, Math.min(25, Number(body.maxPerRun || 5)));
+      const maxPerRun = Math.max(
+        1,
+        Math.min(DEFAULT_CONFIG.maxBatchLimit, Number(body.maxPerRun || DEFAULT_CONFIG.maxPerRun)),
+      );
       const maxNoteLength = Math.max(50, Math.min(300, Number(body.maxNoteLength || 200)));
-      const minDelayMs = Math.max(2, Number(body.minDelaySec || (dryRun ? 8 : 45))) * 1000;
-      const maxDelayMs = Math.max(minDelayMs, Number(body.maxDelaySec || (dryRun ? 15 : 120)) * 1000);
+      const minDelayFloor = dryRun ? 2 : 10;
+      const minDelayMs =
+        Math.max(minDelayFloor, Math.min(300, Number(body.minDelaySec ?? (dryRun ? 8 : 45)))) * 1000;
+      const maxDelayMs = Math.max(
+        minDelayMs,
+        Math.min(300_000, Math.max(minDelayMs, Number(body.maxDelaySec ?? (dryRun ? 15 : 120)) * 1000)),
+      );
+      const requireApproval = Boolean(body.requireApproval);
+      const fallbackSendWithoutNote = body.fallbackSendWithoutNote !== false;
 
       state.running = true;
+      state.runStatus = 'running';
+      state.paused = false;
+      state.pauseReason = null;
+      state.pendingApproval = null;
+      state.manualReview = null;
       state.stopRequested = false;
       state.activeRowNumber = null;
       state.waitMessage = null;
       state.lastRun = { dryRun, results: [], summary: null };
 
       // Re-validate preview with chosen maxNoteLength
-      state.sheet.preview = buildValidatedPreview(state.sheet.rawRows, maxNoteLength);
+      state.sheet.preview = await buildValidatedPreview(state.sheet.rawRows, maxNoteLength, runsDir);
 
       const sheetMeta = state.sheet;
-      runOutreachBatch(state.sheet.rawRows, {
+      batchRunner(state.sheet.rawRows, {
         dryRun,
         writeBack: autoSync,
         maxPerRun,
         maxNoteLength,
         minDelayMs,
         maxDelayMs,
+        requireApproval,
+        fallbackSendWithoutNote,
+        runsDir,
+        ...(body.headless !== undefined ? { headless: Boolean(body.headless) } : {}),
+        ...(body.runsDir ? { runsDir: String(body.runsDir) } : {}),
+        ...(body.minActionDelayMs !== undefined
+          ? { minActionDelayMs: Math.max(0, Number(body.minActionDelayMs)) }
+          : {}),
+        ...(body.maxActionDelayMs !== undefined
+          ? { maxActionDelayMs: Math.max(0, Number(body.maxActionDelayMs)) }
+          : {}),
+        ...(typeof body.onContextCreated === 'function'
+          ? { onContextCreated: body.onContextCreated }
+          : {}),
         shouldStop: () => state.stopRequested,
+        waitWhilePaused: async () => {
+          if (state.stopRequested) return 'stop';
+          if (!state.paused) return 'resume';
+          return new Promise((resolve) => {
+            pauseWaiter = resolve;
+          });
+        },
+        onApprovalRequired: requireApproval
+          ? (proposal) => {
+              if (state.stopRequested) return Promise.resolve('stop');
+              state.runStatus = 'awaiting_approval';
+              state.pendingApproval = proposal;
+              return new Promise((resolve) => {
+                approvalWaiter = resolve;
+              });
+            }
+          : undefined,
+        onManualReviewRequired: (issue) => {
+          if (state.stopRequested) return Promise.resolve('stop');
+          state.runStatus = 'manual_review';
+          state.paused = true;
+          state.pauseReason = issue.reason;
+          state.manualReview = issue;
+          return new Promise((resolve) => {
+            manualReviewWaiter = resolve;
+          });
+        },
         onRowProcessed: autoSync
           ? (item) =>
               syncSingleRowToGoogleSheet({
@@ -400,17 +521,43 @@ export function createAppServer({ port = PORT } = {}) {
             const idx = state.lastRun.results.findIndex((r) => r.rowNumber === evt.result.rowNumber);
             if (idx >= 0) state.lastRun.results[idx] = evt.result;
             else state.lastRun.results.push(evt.result);
-            if (!dryRun || evt.result.newStatus === 'Accepted' || evt.result.newStatus === 'Pending') {
+            if (
+              !dryRun ||
+              evt.result.newStatus === 'Accepted' ||
+              evt.result.newStatus === 'Accepted - Follow-up Needed' ||
+              evt.result.newStatus === 'Pending' ||
+              evt.result.newStatus === 'Pending - No Note' ||
+              evt.result.newStatus === 'Message Sent'
+            ) {
               applyResultToSheetRows(state.sheet, evt.result);
-              state.sheet.preview = buildValidatedPreview(state.sheet.rawRows, maxNoteLength);
+              const syncPreview = validateAndDedupeRows(state.sheet.rawRows, { maxNoteLength });
+              state.sheet.preview = {
+                ...summarizeValidationReport(syncPreview),
+                rows: syncPreview,
+              };
               evt.preview = state.sheet.preview;
             }
           } else if (evt.type === 'waiting') {
             state.activeRowNumber = null;
             state.waitMessage = `Waiting ${Math.round(evt.waitMs / 1000)}s before row ${evt.nextRowNumber}...`;
+          } else if (evt.type === 'paused') {
+            state.runStatus = 'paused';
+            state.paused = true;
+            state.pauseReason = evt.reason || 'Paused by user';
+          } else if (evt.type === 'resumed') {
+            state.runStatus = 'running';
+            state.paused = false;
+            state.pauseReason = null;
+            state.manualReview = null;
           } else if (evt.type === 'run_finished') {
             state.activeRowNumber = null;
             state.waitMessage = null;
+            state.running = false;
+            state.runStatus = 'idle';
+            state.paused = false;
+            state.pauseReason = null;
+            state.pendingApproval = null;
+            state.manualReview = null;
             state.lastRun = {
               dryRun,
               summary: evt.summary,
@@ -423,22 +570,99 @@ export function createAppServer({ port = PORT } = {}) {
       })
         .then(() => {
           state.running = false;
+          state.runStatus = 'idle';
+          state.paused = false;
+          state.pendingApproval = null;
+          state.manualReview = null;
+          resolveWaiters('stop', 'stop');
         })
         .catch(async (err) => {
           state.running = false;
+          state.runStatus = 'idle';
+          state.paused = false;
+          state.pauseReason = null;
+          state.pendingApproval = null;
+          state.manualReview = null;
           state.activeRowNumber = null;
           state.waitMessage = null;
+          resolveWaiters('stop', 'stop');
           const authReady = await hasSavedBraveSession();
           broadcast('auth_done', { authReady });
           broadcast('run_error', { error: err.message });
         });
 
-      sendJson(res, 202, { ok: true, dryRun, maxPerRun, maxNoteLength });
+      sendJson(res, 202, { ok: true, dryRun, maxPerRun, maxNoteLength, requireApproval });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/pause') {
+      if (!state.running) {
+        sendJson(res, 409, { error: 'No active automation run to pause.' });
+        return;
+      }
+      if (state.pendingApproval || state.manualReview) {
+        sendJson(res, 409, { error: 'Automation is already waiting for approval or manual review.' });
+        return;
+      }
+      state.paused = true;
+      state.runStatus = 'paused';
+      state.pauseReason = 'Paused by user';
+      broadcast('progress', { type: 'paused', reason: state.pauseReason });
+      sendJson(res, 200, { ok: true, runStatus: state.runStatus, paused: true });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/resume') {
+      if (!state.running) {
+        sendJson(res, 409, { error: 'No active automation run to resume.' });
+        return;
+      }
+      state.paused = false;
+      state.pauseReason = null;
+      state.manualReview = null;
+      state.runStatus = 'running';
+      if (manualReviewWaiter) {
+        const fn = manualReviewWaiter;
+        manualReviewWaiter = null;
+        fn('resume');
+      } else if (pauseWaiter) {
+        const fn = pauseWaiter;
+        pauseWaiter = null;
+        fn('resume');
+      }
+      broadcast('progress', { type: 'resumed', reason: 'Resumed by user' });
+      sendJson(res, 200, { ok: true, runStatus: state.runStatus, paused: false });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/approve') {
+      if (!state.running || !approvalWaiter) {
+        sendJson(res, 409, { error: 'No prospect action is waiting for approval.' });
+        return;
+      }
+      const body = await readJsonBody(req);
+      const decision = String(body.decision || '').trim().toLowerCase();
+      if (!['approve', 'skip', 'stop'].includes(decision)) {
+        sendJson(res, 400, { error: 'Decision must be "approve", "skip", or "stop".' });
+        return;
+      }
+      state.pendingApproval = null;
+      state.runStatus = decision === 'stop' ? 'idle' : 'running';
+      if (decision === 'stop') state.stopRequested = true;
+      const fn = approvalWaiter;
+      approvalWaiter = null;
+      fn(decision);
+      broadcast('progress', { type: 'approval_resolved', decision });
+      sendJson(res, 200, { ok: true, decision });
       return;
     }
 
     if (req.method === 'POST' && pathname === '/api/stop') {
       state.stopRequested = true;
+      state.paused = false;
+      state.pendingApproval = null;
+      state.manualReview = null;
+      resolveWaiters('stop', 'stop');
       sendJson(res, 200, { ok: true, message: 'Stop requested; halting after current action.' });
       return;
     }

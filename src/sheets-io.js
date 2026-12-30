@@ -21,6 +21,8 @@ const RECOGNIZED_HEADER_NAMES = new Set([
   'connection status',
   'connection request status',
   'request status',
+  'follow-up status',
+  'dm status',
   'status',
 ]);
 
@@ -280,5 +282,86 @@ export async function writeRunArtifacts(runsDir, runId, results, summary) {
   );
 
   return { jsonlPath, latestPath };
+}
+
+/**
+ * Load the local outreach ledger (`runs/outreach-history.json`) mapping canonical profile URLs
+ * to prior live Pending/Accepted states so read-only inputs never cause duplicate invitations.
+ * @param {string} historyPath
+ * @returns {Promise<Record<string, { status: string, requestStatus?: string, name?: string, updatedAt?: string }>>}
+ */
+export async function loadOutreachHistory(historyPath) {
+  try {
+    const raw = await fs.readFile(historyPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Persist newly verified live outreach outcomes (`Pending` / `Accepted`) into local history.
+ * Never records dry-run results so safe preview runs stay repeatable.
+ * @param {string} historyPath
+ * @param {Array<{ canonicalUrl?: string, profileUrl?: string, newStatus?: string, requestStatus?: string, name?: string, updatedAt?: string }>} entries
+ */
+const TRACKED_HISTORY_STATUSES = new Set([
+  'Pending',
+  'Pending - No Note',
+  'Accepted',
+  'Accepted - Follow-up Needed',
+  'Message Sent',
+]);
+
+export async function recordOutreachHistory(historyPath, entries = []) {
+  if (!entries.length) return {};
+  await fs.mkdir(path.dirname(historyPath), { recursive: true });
+  const history = await loadOutreachHistory(historyPath);
+  let changed = false;
+
+  for (const entry of entries) {
+    const status = entry?.newStatus;
+    const key = String(entry.canonicalUrl || entry.profileUrl || '').trim().toLowerCase();
+    if (!key) continue;
+
+    const existing = history[key] || {};
+    if (status === 'Skipped' && existing.sentWithoutNote && !existing.messageSent) {
+      history[key] = {
+        ...existing,
+        status: 'Skipped',
+        sentWithoutNote: false,
+        followUpStatus: entry.followUpStatus || 'Skipped',
+        updatedAt: entry.updatedAt || new Date().toISOString(),
+      };
+      changed = true;
+      continue;
+    }
+    if (!TRACKED_HISTORY_STATUSES.has(status)) continue;
+    const messageSent =
+      status === 'Message Sent' || Boolean(entry.messageSent) || Boolean(existing.messageSent);
+    const sentWithoutNote =
+      status === 'Pending - No Note' ||
+      status === 'Accepted - Follow-up Needed' ||
+      Boolean(entry.sentWithoutNote) ||
+      Boolean(existing.sentWithoutNote);
+
+    history[key] = {
+      status: messageSent ? 'Message Sent' : status,
+      requestStatus: entry.requestStatus || existing.requestStatus || status,
+      followUpStatus: entry.followUpStatus || existing.followUpStatus || '',
+      sentWithoutNote,
+      messageSent,
+      messageSentAt: entry.messageSentAt || existing.messageSentAt || null,
+      name: entry.name || existing.name || '',
+      updatedAt: entry.updatedAt || new Date().toISOString(),
+    };
+    changed = true;
+  }
+
+  if (changed) {
+    await fs.writeFile(historyPath, JSON.stringify(history, null, 2), 'utf8');
+  }
+  return history;
 }
 

@@ -298,3 +298,120 @@ test('multi-tab gsheets output parses cleanly and respects gid or prefers Prospe
   assert.equal(loadedByGid.rows[0].Company, 'Acme Corp');
 });
 
+test('planRowCellUpdates skips Dry Run fallback/DM previews and tracks Pending - No Note and Message Sent cleanly', () => {
+  const headers = [
+    'Name',
+    'LinkedIn Profile URL',
+    'Connection Status',
+    'Personalized Message',
+    'Connection Request Status',
+    'Follow-up Status',
+  ];
+
+  assert.deepEqual(
+    planRowCellUpdates({
+      sheetTitle: 'Tracker',
+      headers,
+      item: { rowNumber: 3, newStatus: 'Not Connected', requestStatus: 'Dry Run - Ready (No Note)' },
+    }),
+    [],
+  );
+  assert.deepEqual(
+    planRowCellUpdates({
+      sheetTitle: 'Tracker',
+      headers,
+      item: { rowNumber: 3, newStatus: 'Accepted - Follow-up Needed', requestStatus: 'Dry Run - DM Ready' },
+    }),
+    [],
+  );
+
+  assert.deepEqual(
+    planRowCellUpdates({
+      sheetTitle: 'Tracker',
+      headers,
+      item: {
+        rowNumber: 4,
+        newStatus: 'Pending - No Note',
+        requestStatus: 'Sent (No Note)',
+        followUpStatus: 'Awaiting Acceptance',
+      },
+    }),
+    [
+      { rowNumber: 4, range: "'Tracker'!C4", value: 'Pending - No Note' },
+      { rowNumber: 4, range: "'Tracker'!E4", value: 'Sent (No Note)' },
+      { rowNumber: 4, range: "'Tracker'!F4", value: 'Awaiting Acceptance' },
+    ],
+  );
+
+  assert.deepEqual(
+    planRowCellUpdates({
+      sheetTitle: 'Tracker',
+      headers,
+      item: {
+        rowNumber: 4,
+        newStatus: 'Message Sent',
+        requestStatus: 'Message Sent',
+        followUpStatus: 'Message Sent',
+      },
+    }),
+    [
+      { rowNumber: 4, range: "'Tracker'!C4", value: 'Message Sent' },
+      { rowNumber: 4, range: "'Tracker'!E4", value: 'Message Sent' },
+      { rowNumber: 4, range: "'Tracker'!F4", value: 'Message Sent' },
+    ],
+  );
+
+  // Formula-injection escaping covers =, +, -, and @
+  assert.equal(escapeCellValue('-10'), "'-10");
+  assert.equal(escapeCellValue('@mention'), "'@mention");
+  assert.equal(escapeCellValue('=HYPERLINK("a","b")'), "'=HYPERLINK(\"a\"\\,\"b\")");
+});
+
+test('syncResultsToGoogleSheet marks synced rows incrementally so retries skip already-updated rows', async () => {
+  const calls = [];
+  let failOnceOnRow3 = true;
+  const mockCli = async (args) => {
+    calls.push(args);
+    if (failOnceOnRow3 && args[3].includes('3')) {
+      failOnceOnRow3 = false;
+      throw new Error('Transient error on row 3');
+    }
+    return 'Wrote 1 rows.';
+  };
+
+  const results = [
+    { rowNumber: 2, newStatus: 'Pending', requestStatus: 'Sent' },
+    { rowNumber: 3, newStatus: 'Pending', requestStatus: 'Sent' },
+  ];
+
+  await assert.rejects(
+    syncResultsToGoogleSheet({
+      spreadsheetId: 'SHEET_123',
+      sheetTitle: 'Tracker',
+      headers: ['Name', 'LinkedIn Profile URL', 'Connection Status', 'Personalized Message', 'Connection Request Status'],
+      results,
+      cliRunner: mockCli,
+    }),
+    /Transient error on row 3/,
+  );
+
+  assert.equal(results[0].sheetSynced, true);
+  assert.equal(results[1].sheetSynced, undefined);
+
+  calls.length = 0;
+  const retry = await syncResultsToGoogleSheet({
+    spreadsheetId: 'SHEET_123',
+    sheetTitle: 'Tracker',
+    headers: ['Name', 'LinkedIn Profile URL', 'Connection Status', 'Personalized Message', 'Connection Request Status'],
+    results,
+    cliRunner: mockCli,
+  });
+
+  assert.equal(retry.updatedCells, 2);
+  assert.equal(results[1].sheetSynced, true);
+  assert.deepEqual(calls, [
+    ['mutate', 'write', 'SHEET_123', "'Tracker'!C3", 'Pending'],
+    ['mutate', 'write', 'SHEET_123', "'Tracker'!E3", 'Sent'],
+  ]);
+});
+

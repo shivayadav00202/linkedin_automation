@@ -4,15 +4,19 @@ const PAGE_SIZE = 100;
 
 function getBadgeClass(statusText) {
   const lower = String(statusText || '').toLowerCase();
-  if (lower.includes('ready') || lower === 'sent' || lower.includes('accepted')) return 'ok';
-  if (lower.includes('skip') || lower.includes('pending') || lower.includes('review')) return 'warn';
-  if (lower.includes('error') || lower.includes('fail') || lower.includes('halt')) return 'err';
+  if (lower.includes('ready') || lower === 'sent' || lower.includes('message sent') || lower.includes('accepted')) return 'ok';
+  if (lower.includes('manual review') || lower.includes('error') || lower.includes('fail') || lower.includes('halt')) {
+    return 'err';
+  }
+  if (lower.includes('skip') || lower.includes('pending') || lower.includes('no note') || lower.includes('review')) return 'warn';
   return 'info';
 }
 
 function getFriendlyStatus(statusText) {
   if (!statusText) return 'Done';
   if (statusText === 'Dry Run - Ready') return 'Preview ready';
+  if (statusText === 'Dry Run - Ready (No Note)') return 'Preview ready (No note fallback)';
+  if (statusText === 'Dry Run - DM Ready') return 'Preview ready (Follow-up DM)';
   return statusText;
 }
 
@@ -30,23 +34,35 @@ export function ProfilesTable({
   const counts = useMemo(() => {
     const c = { all: rows.length, eligible: 0, review: 0, prior: 0, other: 0 };
     for (const r of rows) {
-      if (r.eligible) c.eligible += 1;
+      const outcome = outcomesByRow[r.rowNumber];
+      if (outcome?.newStatus === 'Manual Review Required') c.review += 1;
+      else if (r.eligible) c.eligible += 1;
       else if (r.priorExportMatch) c.prior += 1;
       else if (r.needsReview) c.review += 1;
       else c.other += 1;
     }
     return c;
-  }, [rows]);
+  }, [rows, outcomesByRow]);
 
   const filteredRows = useMemo(() => {
     if (filter === 'eligible') return rows.filter((r) => r.eligible);
-    if (filter === 'review') return rows.filter((r) => r.needsReview);
+    if (filter === 'review') {
+      return rows.filter(
+        (r) => r.needsReview || outcomesByRow[r.rowNumber]?.newStatus === 'Manual Review Required',
+      );
+    }
     if (filter === 'prior') return rows.filter((r) => r.priorExportMatch);
     if (filter === 'other') {
-      return rows.filter((r) => !r.eligible && !r.needsReview && !r.priorExportMatch);
+      return rows.filter(
+        (r) =>
+          !r.eligible &&
+          !r.needsReview &&
+          !r.priorExportMatch &&
+          outcomesByRow[r.rowNumber]?.newStatus !== 'Manual Review Required',
+      );
     }
     return rows;
-  }, [rows, filter]);
+  }, [rows, filter, outcomesByRow]);
 
   const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -225,8 +241,10 @@ export function ProfilesTable({
                             </div>
                           )}
                         </div>
-                      ) : row.eligible ? (
-                        <span className="badge">Ready</span>
+                    ) : row.eligible ? (
+                        <span className={row.actionType === 'follow_up_message' ? 'badge info' : 'badge'}>
+                          {row.actionType === 'follow_up_message' ? 'Follow-up ready' : 'Ready'}
+                        </span>
                       ) : row.priorExportMatch ? (
                         <div>
                           <span className="badge warn">Skipped - Prior Export</span>

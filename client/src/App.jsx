@@ -17,6 +17,8 @@ export default function App() {
   const [config, setConfig] = useState({
     runMode: 'dry',
     autoSync: false,
+    requireApproval: false,
+    fallbackSendWithoutNote: true,
     maxPerRun: 5,
     maxNoteLength: 200,
     minDelaySec: 8,
@@ -24,8 +26,12 @@ export default function App() {
   });
 
   const [isRunning, setIsRunning] = useState(false);
+  const [runStatus, setRunStatus] = useState('idle');
+  const [pendingApproval, setPendingApproval] = useState(null);
+  const [manualReview, setManualReview] = useState(null);
   const [activeRowNumber, setActiveRowNumber] = useState(null);
   const [outcomesByRow, setOutcomesByRow] = useState({});
+  const [runSummary, setRunSummary] = useState(null);
   const [runBanner, setRunBanner] = useState(null);
   const [syncing, setSyncing] = useState(false);
   const [screenshot, setScreenshot] = useState(null);
@@ -38,10 +44,16 @@ export default function App() {
         if (data.browserName) setBrowserName(data.browserName);
         setAuthOpening(Boolean(data.authOpening));
         setIsRunning(Boolean(data.running));
+        setRunStatus(data.runStatus || (data.running ? 'running' : 'idle'));
+        setPendingApproval(data.pendingApproval || null);
+        setManualReview(data.manualReview || null);
         setActiveRowNumber(data.activeRowNumber ?? null);
         if (data.sheet) {
           setSheet(data.sheet);
           if (data.sheet.url) setSheetUrl(data.sheet.url);
+        }
+        if (data.lastRun?.summary) {
+          setRunSummary(data.lastRun.summary);
         }
         if (data.lastRun?.results) {
           const map = {};
@@ -52,8 +64,9 @@ export default function App() {
         }
         if (data.running) {
           setRunBanner({
-            kind: 'info',
+            kind: data.manualReview ? 'error' : 'info',
             text:
+              data.pauseReason ||
               data.waitMessage ||
               (data.activeRowNumber
                 ? `Checking Row #${data.activeRowNumber}...`
@@ -83,18 +96,20 @@ export default function App() {
     evtSource.addEventListener('auth_error', (e) => {
       const d = JSON.parse(e.data);
       setAuthOpening(false);
-      setRunBanner({ kind: 'error', text: d.error || 'Brave login failed.' });
+      setRunBanner({ kind: 'error', text: d.error || 'Browser login failed.' });
     });
 
     evtSource.addEventListener('progress', (e) => {
       const evt = JSON.parse(e.data);
       if (evt.type === 'row_start') {
         setActiveRowNumber(evt.rowNumber);
+        setPendingApproval(null);
         setRunBanner({
           kind: 'info',
           text: `Checking Row #${evt.rowNumber} (${evt.name || evt.profileUrl})...`,
         });
       } else if (evt.type === 'row_done') {
+        setPendingApproval(null);
         setOutcomesByRow((prev) => ({
           ...prev,
           [evt.result.rowNumber]: evt.result,
@@ -108,9 +123,42 @@ export default function App() {
           kind: 'info',
           text: `Waiting ${Math.round(evt.waitMs / 1000)}s before Row #${evt.nextRowNumber}...`,
         });
+      } else if (evt.type === 'paused') {
+        setRunStatus('paused');
+        setRunBanner({ kind: 'info', text: evt.reason || 'Automation paused.' });
+      } else if (evt.type === 'resumed') {
+        setRunStatus('running');
+        setManualReview(null);
+        setRunBanner({ kind: 'info', text: evt.reason || 'Automation resumed.' });
+      } else if (evt.type === 'approval_required') {
+        setRunStatus('awaiting_approval');
+        setPendingApproval(evt);
+        setRunBanner({
+          kind: 'info',
+          text: `Manual approval requested for Row #${evt.rowNumber} (${evt.name || 'Prospect'}).`,
+        });
+      } else if (evt.type === 'approval_resolved') {
+        setPendingApproval(null);
+        setRunStatus('running');
+      } else if (evt.type === 'note_quota_fallback') {
+        setRunBanner({
+          kind: 'info',
+          text: evt.reason || 'Note quota reached — continuing with "Send without a note" fallback.',
+        });
+      } else if (evt.type === 'manual_review_required') {
+        setRunStatus('manual_review');
+        setManualReview(evt);
+        setRunBanner({
+          kind: 'error',
+          text: `Paused for manual review: ${evt.reason}`,
+        });
       } else if (evt.type === 'run_finished') {
         setActiveRowNumber(null);
         setIsRunning(false);
+        setRunStatus('idle');
+        setPendingApproval(null);
+        setManualReview(null);
+        if (evt.summary) setRunSummary(evt.summary);
         if (evt.results) {
           const map = {};
           evt.results.forEach((r) => {
@@ -118,10 +166,10 @@ export default function App() {
           });
           setOutcomesByRow(map);
         }
-        const halted = evt.summary?.haltedReason ? ` (Stopped: ${evt.summary.haltedReason})` : '';
+        const halted = evt.summary?.haltedReason ? ` (${evt.summary.haltedReason})` : '';
         setRunBanner({
           kind: evt.summary?.haltedReason ? 'error' : 'success',
-          text: `${evt.summary?.dryRun ? 'Preview complete' : 'Finished sending'}: checked ${evt.summary?.processed ?? 0} profile(s)${halted}.`,
+          text: `${evt.summary?.dryRun ? 'Preview complete' : 'Batch complete'}: checked ${evt.summary?.processed ?? 0} profile(s)${halted}.`,
         });
       }
     });
@@ -130,6 +178,9 @@ export default function App() {
       const d = JSON.parse(e.data);
       setActiveRowNumber(null);
       setIsRunning(false);
+      setRunStatus('idle');
+      setPendingApproval(null);
+      setManualReview(null);
       setRunBanner({ kind: 'error', text: d.error || 'Run failed.' });
     });
 
@@ -154,6 +205,7 @@ export default function App() {
       if (!res.ok) throw new Error(data.error || 'Failed to load sheet');
       setSheet(data);
       setOutcomesByRow({});
+      setRunSummary(null);
       setSheetBanner({
         kind: 'success',
         text: `Loaded ${data.preview.total} rows from "${data.sheetTitle || 'First Sheet'}".`,
@@ -185,7 +237,7 @@ export default function App() {
       } else {
         const bytes = new Uint8Array(await file.arrayBuffer());
         let binary = '';
-        const chunkSize = 0x8000;
+        const chunkSize = 0x4000;
         for (let i = 0; i < bytes.length; i += chunkSize) {
           binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
         }
@@ -205,6 +257,7 @@ export default function App() {
       setSheetUrl('');
       setSheet(data);
       setOutcomesByRow({});
+      setRunSummary(null);
       setSheetBanner({
         kind: 'success',
         text: `Loaded ${data.preview.total} rows from "${data.sheetTitle || file.name}" (${data.preview.eligible} eligible, ${data.preview.skippedPriorExport || 0} prior-export skipped, ${data.preview.needsReview || 0} flagged for review).`,
@@ -217,40 +270,48 @@ export default function App() {
   };
 
   const handleOpenAuth = async () => {
-    const res = await fetch('/api/auth', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ switchAccount: authReady }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      setRunBanner({ kind: 'error', text: data.error });
-      return;
+    try {
+      const res = await fetch('/api/auth', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ switchAccount: authReady }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setRunBanner({ kind: 'error', text: data.error });
+        return;
+      }
+      setAuthOpening(true);
+      setRunBanner({
+        kind: 'info',
+        text: data.switchAccount
+          ? `Cleared previous session. Sign into your new LinkedIn account in ${data.browserName || browserName}.`
+          : `Sign into LinkedIn in the ${data.browserName || browserName} window. It will close automatically once signed in.`,
+      });
+    } catch (err) {
+      setRunBanner({ kind: 'error', text: err.message || 'Could not open LinkedIn login window.' });
     }
-    setAuthOpening(true);
-    setRunBanner({
-      kind: 'info',
-      text: data.switchAccount
-        ? `Cleared previous session. Sign into your new LinkedIn account in ${data.browserName || browserName}.`
-        : `Sign into LinkedIn in the ${data.browserName || browserName} window. It will close automatically once signed in.`,
-    });
   };
 
   const handleStartRun = async () => {
     const dryRun = config.runMode === 'dry';
     if (!dryRun) {
       const ok = window.confirm(
-        'This will send real LinkedIn connection invites to eligible people. Continue?',
+        'This will send real LinkedIn connection invites within your configured delays and batch limit. Continue?',
       );
       if (!ok) return;
     }
     setOutcomesByRow({});
+    setRunSummary(null);
+    setPendingApproval(null);
+    setManualReview(null);
     setIsRunning(true);
+    setRunStatus('running');
     setRunBanner({
       kind: 'info',
       text: dryRun
-        ? `Running preview in ${browserName} (nothing will be sent)...`
-        : `Sending connection invites in ${browserName}...`,
+        ? `Running safe preview in ${browserName} (nothing will be sent)...`
+        : `Starting cautious outreach in ${browserName}...`,
     });
 
     try {
@@ -260,6 +321,8 @@ export default function App() {
         body: JSON.stringify({
           dryRun,
           autoSync: config.autoSync,
+          requireApproval: config.requireApproval,
+          fallbackSendWithoutNote: config.fallbackSendWithoutNote,
           maxPerRun: config.maxPerRun,
           maxNoteLength: config.maxNoteLength,
           minDelaySec: config.minDelaySec,
@@ -269,17 +332,69 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) {
         setIsRunning(false);
+        setRunStatus('idle');
         setRunBanner({ kind: 'error', text: data.error });
       }
     } catch (err) {
       setIsRunning(false);
+      setRunStatus('idle');
       setRunBanner({ kind: 'error', text: err.message || 'Failed to start run.' });
     }
   };
 
+  const handlePauseRun = async () => {
+    try {
+      const res = await fetch('/api/pause', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        setRunBanner({ kind: 'error', text: data.error });
+      }
+    } catch (err) {
+      setRunBanner({ kind: 'error', text: err.message || 'Failed to pause run.' });
+    }
+  };
+
+  const handleResumeRun = async () => {
+    try {
+      const res = await fetch('/api/resume', { method: 'POST' });
+      const data = await res.json();
+      if (!res.ok) {
+        setRunBanner({ kind: 'error', text: data.error });
+        return;
+      }
+      setManualReview(null);
+    } catch (err) {
+      setRunBanner({ kind: 'error', text: err.message || 'Failed to resume run.' });
+    }
+  };
+
+  const handleApproveDecision = async (decision) => {
+    try {
+      const res = await fetch('/api/approve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setRunBanner({ kind: 'error', text: data.error });
+        return;
+      }
+      setPendingApproval(null);
+    } catch (err) {
+      setRunBanner({ kind: 'error', text: err.message || 'Failed to submit approval decision.' });
+    }
+  };
+
   const handleStopRun = async () => {
-    await fetch('/api/stop', { method: 'POST' });
-    setRunBanner({ kind: 'info', text: 'Stop requested—halting cleanly after current step.' });
+    try {
+      await fetch('/api/stop', { method: 'POST' });
+      setPendingApproval(null);
+      setManualReview(null);
+      setRunBanner({ kind: 'info', text: 'Stop requested — halting cleanly after current step.' });
+    } catch (err) {
+      setRunBanner({ kind: 'error', text: err.message || 'Failed to stop run.' });
+    }
   };
 
   const handleSyncSheet = async () => {
@@ -325,17 +440,28 @@ export default function App() {
         config={config}
         onConfigChange={setConfig}
         isRunning={isRunning}
+        runStatus={runStatus}
+        pendingApproval={pendingApproval}
+        manualReview={manualReview}
+        runSummary={runSummary}
         hasRows={Boolean(sheet?.preview?.rows?.length)}
         canSync={Boolean(
           sheet?.spreadsheetId &&
             Object.values(outcomesByRow).some(
-              (r) => !r.skippedBeforeVisit && !r.deferred && r.requestStatus !== 'Dry Run - Ready',
+              (r) =>
+                !r.skippedBeforeVisit &&
+                !r.deferred &&
+                !String(r.requestStatus || '').startsWith('Dry Run -'),
             ),
         )}
         syncing={syncing}
         onStartRun={handleStartRun}
+        onPauseRun={handlePauseRun}
+        onResumeRun={handleResumeRun}
+        onApproveDecision={handleApproveDecision}
         onStopRun={handleStopRun}
         onSyncSheet={handleSyncSheet}
+        onOpenShot={(shotPath, title) => setScreenshot({ path: shotPath, title })}
         banner={runBanner}
       />
 
@@ -352,4 +478,3 @@ export default function App() {
     </div>
   );
 }
-

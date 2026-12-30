@@ -26,13 +26,34 @@ test('HTTP API server handles status, CSV import, validation errors, screenshot 
     assert.equal(typeof status.authReady, 'boolean');
     assert.ok(['Brave', 'Chrome', 'Custom Browser'].includes(status.browserName));
 
-    // 2. Invalid JSON returns 400
+    // 2. Invalid JSON / missing sheet URL / empty CSV / invalid .xlsx return 400
     const badJson = await fetch(`${baseUrl}/api/sheets/load`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: '{invalid',
     });
     assert.equal(badJson.status, 400);
+
+    const emptySheetUrl = await fetch(`${baseUrl}/api/sheets/load`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url: '   ' }),
+    });
+    assert.equal(emptySheetUrl.status, 400);
+
+    const emptyCsv = await fetch(`${baseUrl}/api/sheets/import-csv`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ csvText: 'Name,LinkedIn Profile URL\n' }),
+    });
+    assert.equal(emptyCsv.status, 400);
+
+    const badXlsx = await fetch(`${baseUrl}/api/sheets/import-xlsx`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fileName: 'bad.xlsx', base64: 'bm90LWEtemlw' }),
+    });
+    assert.equal(badXlsx.status, 400);
 
     // 3. Running before loading sheet returns 400
     const runEmpty = await fetch(`${baseUrl}/api/run`, {
@@ -112,6 +133,175 @@ test('HTTP API server handles status, CSV import, validation errors, screenshot 
     assert.equal(xlsxLoaded.preview.skippedPriorExport, 1);
   } finally {
     await fs.rm(tempShotDir, { recursive: true, force: true }).catch(() => {});
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('HTTP server enforces batch caps, live delay floors, pause/resume, manual approval, and security review resume controls (mocked)', async () => {
+  let capturedConfig = null;
+  let capturedDecision = null;
+  let capturedReviewAction = null;
+
+  const mockBatchRunner = async (rows, opts) => {
+    capturedConfig = opts;
+    opts.onProgress({ type: 'run_started', runId: 'mock-run', totalEligible: 1, dryRun: opts.dryRun });
+    opts.onProgress({ type: 'row_start', rowNumber: 2, name: 'Mock Person', profileUrl: rows[0]['LinkedIn Profile URL'] });
+
+    // Hold briefly to let /api/pause -> /api/resume exercise waitWhilePaused
+    await new Promise((r) => setTimeout(r, 80));
+    const pauseOutcome = await opts.waitWhilePaused();
+    assert.equal(pauseOutcome, 'resume');
+
+    // Trigger manual approval gate
+    opts.onProgress({
+      type: 'approval_required',
+      rowNumber: 2,
+      name: 'Mock Person',
+      profileUrl: rows[0]['LinkedIn Profile URL'],
+      personalizedMessage: rows[0]['Personalized Message'],
+      dryRun: opts.dryRun,
+    });
+    capturedDecision = await opts.onApprovalRequired({
+      rowNumber: 2,
+      name: 'Mock Person',
+      profileUrl: rows[0]['LinkedIn Profile URL'],
+      personalizedMessage: rows[0]['Personalized Message'],
+      dryRun: opts.dryRun,
+    });
+    if (opts.shouldStop?.() || capturedDecision === 'stop') {
+      const stoppedSummary = { dryRun: opts.dryRun, processed: 0, haltedReason: 'Stopped by user' };
+      opts.onProgress({ type: 'run_finished', runId: 'mock-run', summary: stoppedSummary, results: [] });
+      return { summary: stoppedSummary, results: [] };
+    }
+
+    // Trigger security review gate
+    opts.onProgress({
+      type: 'manual_review_required',
+      kind: 'security_check',
+      reason: 'Mock security verification',
+      rowNumber: 2,
+    });
+    capturedReviewAction = await opts.onManualReviewRequired({
+      kind: 'security_check',
+      reason: 'Mock security verification',
+      rowNumber: 2,
+    });
+
+    const results = [
+      {
+        rowNumber: 2,
+        name: 'Mock Person',
+        profileUrl: rows[0]['LinkedIn Profile URL'],
+        previousStatus: 'Not Connected',
+        newStatus: 'Pending',
+        requestStatus: 'Sent',
+        note: 'Mock approved & sent',
+      },
+    ];
+    const summary = {
+      dryRun: opts.dryRun,
+      processed: 1,
+      statusCounts: { sent: 1 },
+      haltedReason: null,
+    };
+    opts.onProgress({ type: 'row_done', result: results[0] });
+    opts.onProgress({ type: 'run_finished', runId: 'mock-run', summary, results });
+    return { summary, results };
+  };
+
+  const server = createAppServer({ port: 0, batchRunner: mockBatchRunner });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    await fetch(`${baseUrl}/api/sheets/import-csv`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        csvText: 'Name,LinkedIn Profile URL,Connection Status,Personalized Message\nMock Person,https://www.linkedin.com/in/mock-person/,Not Connected,Hi Mock!',
+      }),
+    });
+
+    // Live run with extreme requested values clamps maxPerRun <= 20 and minDelayMs >= 10_000
+    const startRes = await fetch(`${baseUrl}/api/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        dryRun: false,
+        requireApproval: true,
+        maxPerRun: 99,
+        minDelaySec: 1,
+        maxDelaySec: 2,
+      }),
+    });
+    assert.equal(startRes.status, 202);
+
+    const pauseRes = await fetch(`${baseUrl}/api/pause`, { method: 'POST' });
+    assert.equal(pauseRes.status, 200);
+    await new Promise((r) => setTimeout(r, 110));
+
+    let st = await (await fetch(`${baseUrl}/api/status`)).json();
+    assert.equal(st.paused, true);
+    assert.equal(st.runStatus, 'paused');
+
+    const resumeRes = await fetch(`${baseUrl}/api/resume`, { method: 'POST' });
+    assert.equal(resumeRes.status, 200);
+    await new Promise((r) => setTimeout(r, 40));
+
+    st = await (await fetch(`${baseUrl}/api/status`)).json();
+    assert.equal(st.runStatus, 'awaiting_approval');
+    assert.equal(st.pendingApproval?.rowNumber, 2);
+
+    const approveRes = await fetch(`${baseUrl}/api/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'approve' }),
+    });
+    assert.equal(approveRes.status, 200);
+    await new Promise((r) => setTimeout(r, 40));
+
+    st = await (await fetch(`${baseUrl}/api/status`)).json();
+    assert.equal(st.runStatus, 'manual_review');
+    assert.equal(st.manualReview?.kind, 'security_check');
+
+    const reviewResumeRes = await fetch(`${baseUrl}/api/resume`, { method: 'POST' });
+    assert.equal(reviewResumeRes.status, 200);
+    await new Promise((r) => setTimeout(r, 50));
+
+    st = await (await fetch(`${baseUrl}/api/status`)).json();
+    assert.equal(st.running, false);
+    assert.equal(st.runStatus, 'idle');
+    assert.equal(capturedConfig.maxPerRun, 20);
+    assert.equal(capturedConfig.minDelayMs, 10_000);
+    assert.equal(capturedDecision, 'approve');
+    assert.equal(capturedReviewAction, 'resume');
+
+    // Verify invalid /api/approve returns 400 and /api/stop wakes paused approval cleanly
+    await fetch(`${baseUrl}/api/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dryRun: true, requireApproval: true }),
+    });
+    await fetch(`${baseUrl}/api/pause`, { method: 'POST' });
+    await new Promise((r) => setTimeout(r, 120));
+    await fetch(`${baseUrl}/api/resume`, { method: 'POST' });
+    await new Promise((r) => setTimeout(r, 40));
+
+    const badApprove = await fetch(`${baseUrl}/api/approve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ decision: 'invalid-action' }),
+    });
+    assert.equal(badApprove.status, 400);
+
+    const stopApprove = await fetch(`${baseUrl}/api/stop`, { method: 'POST' });
+    assert.equal(stopApprove.status, 200);
+    await new Promise((r) => setTimeout(r, 60));
+    const finalStatus = await (await fetch(`${baseUrl}/api/status`)).json();
+    assert.equal(finalStatus.running, false);
+    assert.equal(capturedDecision, 'stop');
+  } finally {
     await new Promise((resolve) => server.close(resolve));
   }
 });

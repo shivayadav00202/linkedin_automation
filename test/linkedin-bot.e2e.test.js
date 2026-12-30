@@ -254,6 +254,8 @@ test('runOutreachBatch handles direct connect, More->TipTap, deduplication, stat
       maxNoteLength: 200,
       minDelayMs: 50,
       maxDelayMs: 50,
+      minActionDelayMs: 10,
+      maxActionDelayMs: 20,
       profileDir,
       runsDir,
       onContextCreated: async (context) => {
@@ -377,6 +379,8 @@ test('runOutreachBatch runs cleanly in Google Chrome (channel: chrome)', async (
       maxNoteLength: 200,
       minDelayMs: 50,
       maxDelayMs: 50,
+      minActionDelayMs: 10,
+      maxActionDelayMs: 20,
       profileDir,
       runsDir,
       onContextCreated: async (context) => {
@@ -458,6 +462,8 @@ test('runOutreachBatch dry-run captures screenshot without clicking Send and han
       maxNoteLength: 200,
       minDelayMs: 50,
       maxDelayMs: 50,
+      minActionDelayMs: 10,
+      maxActionDelayMs: 20,
       profileDir,
       runsDir,
       onContextCreated: async (context) => {
@@ -543,6 +549,8 @@ test('runOutreachBatch respects shouldStop() mid-run without visiting remaining 
       maxNoteLength: 200,
       minDelayMs: 50,
       maxDelayMs: 50,
+      minActionDelayMs: 10,
+      maxActionDelayMs: 20,
       profileDir,
       runsDir,
       shouldStop: () => stopNow,
@@ -659,6 +667,8 @@ test('runOutreachBatch enforces prior-export skips, flags >200-char notes withou
       maxNoteLength: 200,
       minDelayMs: 50,
       maxDelayMs: 50,
+      minActionDelayMs: 10,
+      maxActionDelayMs: 20,
       profileDir,
       runsDir,
       onRowProcessed: async () => {
@@ -744,6 +754,831 @@ test('runOutreachBatch enforces prior-export skips, flags >200-char notes withou
     const upsellRow8 = upsellOutcome.results.find((r) => r.rowNumber === 8);
     assert.equal(upsellRow8.newStatus, 'Not Connected');
     assert.ok(upsellRow8.screenshotPath);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('runOutreachBatch supports manual approval, pause/resume, CAPTCHA/restriction manual review pause, persistent duplicate prevention, and batch caps (mocked)', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'li-controls-e2e-'));
+  const profileDir = path.join(tmpRoot, 'brave-profile');
+  const runsDir = path.join(tmpRoot, 'runs');
+
+  const SECURITY_CAPTCHA_HTML = buildProfilePage(`
+    <h1>Security Verification</h1>
+    <p>Let's do a quick security check to protect your account.</p>
+  `);
+  const RESTRICTION_HTML = buildProfilePage(`
+    <h1>Account Warning</h1>
+    <p>Your account has been temporarily restricted due to unusual behavior.</p>
+  `);
+
+  try {
+    // 1. Manual approval flow: approve row 2, skip row 3, stop row 4
+    const approvals = [];
+    const approvalOutcome = await runOutreachBatch(
+      [
+        {
+          rowNumber: 2,
+          Person: 'Approve User',
+          'LinkedIn URL': 'https://www.linkedin.com/in/approve-user/',
+          'Suggested LinkedIn opener': 'Hi Approve!',
+          'Outreach status (editable)': 'Not Connected',
+        },
+        {
+          rowNumber: 3,
+          Person: 'Skip User',
+          'LinkedIn URL': 'https://www.linkedin.com/in/skip-user/',
+          'Suggested LinkedIn opener': 'Hi Skip!',
+          'Outreach status (editable)': 'Not Connected',
+        },
+        {
+          rowNumber: 4,
+          Person: 'Stop User',
+          'LinkedIn URL': 'https://www.linkedin.com/in/stop-user/',
+          'Suggested LinkedIn opener': 'Hi Stop!',
+          'Outreach status (editable)': 'Not Connected',
+        },
+      ],
+      {
+        dryRun: false,
+        headless: true,
+        requireApproval: true,
+        maxPerRun: 5,
+        minDelayMs: 20,
+        maxDelayMs: 20,
+        minActionDelayMs: 10,
+        maxActionDelayMs: 20,
+        profileDir,
+        runsDir,
+        onApprovalRequired: async (proposal) => {
+          approvals.push(proposal);
+          if (proposal.rowNumber === 2) return 'approve';
+          if (proposal.rowNumber === 3) return 'skip';
+          return 'stop';
+        },
+        onContextCreated: async (context) => {
+          await context.route('https://www.linkedin.com/**', async (route) => {
+            const url = route.request().url();
+            if (url === 'https://www.linkedin.com/feed/') {
+              await route.fulfill({ status: 200, contentType: 'text/html', body: '<html><body>Feed</body></html>' });
+            } else {
+              await route.fulfill({ status: 200, contentType: 'text/html', body: DIRECT_CONNECT_HTML });
+            }
+          });
+        },
+      },
+    );
+
+    assert.equal(approvals.length, 3);
+    assert.ok(approvals[0].screenshotPath);
+    const byRow = new Map(approvalOutcome.results.map((r) => [r.rowNumber, r]));
+    assert.equal(byRow.get(2).newStatus, 'Pending');
+    assert.equal(byRow.get(2).requestStatus, 'Sent');
+    assert.equal(byRow.get(3).newStatus, 'Skipped');
+    assert.match(byRow.get(3).note, /manual approval/i);
+    assert.equal(byRow.get(4).newStatus, 'Not Connected');
+    assert.match(approvalOutcome.summary.haltedReason, /Stopped by user/i);
+
+    // 2. Cross-run local outreach ledger blocks re-inviting Row 2 without changing input sheet
+    const visitedSecondRun = [];
+    const secondRun = await runOutreachBatch(
+      [
+        {
+          rowNumber: 2,
+          Person: 'Approve User',
+          'LinkedIn URL': 'https://www.linkedin.com/in/approve-user/',
+          'Suggested LinkedIn opener': 'Hi again!',
+          'Outreach status (editable)': 'Not contacted / verify prior status',
+        },
+      ],
+      {
+        dryRun: true,
+        headless: true,
+        minDelayMs: 20,
+        maxDelayMs: 20,
+        minActionDelayMs: 10,
+        maxActionDelayMs: 20,
+        profileDir,
+        runsDir,
+        onContextCreated: async (context) => {
+          await context.route('https://www.linkedin.com/**', async (route) => {
+            visitedSecondRun.push(route.request().url());
+            await route.fulfill({ status: 200, contentType: 'text/html', body: DIRECT_CONNECT_HTML });
+          });
+        },
+      },
+    );
+    assert.equal(visitedSecondRun.length, 0);
+    assert.equal(secondRun.summary.processed, 0);
+    assert.match(secondRun.results[0].note, /Already recorded locally as Pending/);
+
+    // 3. CAPTCHA -> pause for manual review -> resume after resolved; Restriction -> halt immediately in non-interactive mode
+    let captchaResolved = false;
+    let manualReviewCount = 0;
+    let challengeContext = null;
+    const securityResumeOutcome = await runOutreachBatch(
+      [
+        {
+          rowNumber: 5,
+          Person: 'Challenge User',
+          'LinkedIn URL': 'https://www.linkedin.com/in/challenge-user/',
+          'Suggested LinkedIn opener': 'Hi Challenge!',
+          'Outreach status (editable)': 'Not Connected',
+        },
+      ],
+      {
+        dryRun: true,
+        headless: true,
+        disableHistory: true,
+        minDelayMs: 20,
+        maxDelayMs: 20,
+        minActionDelayMs: 10,
+        maxActionDelayMs: 20,
+        profileDir,
+        runsDir,
+        onManualReviewRequired: async (issue) => {
+          manualReviewCount += 1;
+          assert.equal(issue.kind, 'security_check');
+          assert.ok(issue.screenshotPath);
+          captchaResolved = true;
+          const activePage = challengeContext?.pages?.()[0];
+          if (activePage) {
+            await activePage.goto(issue.profileUrl, { waitUntil: 'domcontentloaded' });
+          }
+          return 'resume';
+        },
+        onContextCreated: async (context) => {
+          challengeContext = context;
+          await context.route('https://www.linkedin.com/**', async (route) => {
+            const url = route.request().url();
+            if (url === 'https://www.linkedin.com/feed/') {
+              await route.fulfill({ status: 200, contentType: 'text/html', body: '<html><body>Feed</body></html>' });
+            } else {
+              await route.fulfill({
+                status: 200,
+                contentType: 'text/html',
+                body: captchaResolved ? DIRECT_CONNECT_HTML : SECURITY_CAPTCHA_HTML,
+              });
+            }
+          });
+        },
+      },
+    );
+    assert.equal(manualReviewCount, 1);
+    assert.equal(securityResumeOutcome.summary.haltedReason, null);
+    assert.equal(securityResumeOutcome.results[0].requestStatus, 'Dry Run - Ready');
+
+    const restrictionOutcome = await runOutreachBatch(
+      [
+        {
+          rowNumber: 6,
+          Person: 'Restricted Page',
+          'LinkedIn URL': 'https://www.linkedin.com/in/restricted-page/',
+          'Suggested LinkedIn opener': 'Hi Restricted!',
+          'Outreach status (editable)': 'Not Connected',
+        },
+        {
+          rowNumber: 7,
+          Person: 'Should Not Visit',
+          'LinkedIn URL': 'https://www.linkedin.com/in/should-not-visit/',
+          'Suggested LinkedIn opener': 'Hi!',
+          'Outreach status (editable)': 'Not Connected',
+        },
+      ],
+      {
+        dryRun: true,
+        headless: true,
+        disableHistory: true,
+        maxPerRun: 5,
+        minDelayMs: 20,
+        maxDelayMs: 20,
+        minActionDelayMs: 10,
+        maxActionDelayMs: 20,
+        profileDir,
+        runsDir,
+        onContextCreated: async (context) => {
+          await context.route('https://www.linkedin.com/**', async (route) => {
+            const url = route.request().url();
+            if (url === 'https://www.linkedin.com/feed/') {
+              await route.fulfill({ status: 200, contentType: 'text/html', body: '<html><body>Feed</body></html>' });
+            } else {
+              await route.fulfill({ status: 200, contentType: 'text/html', body: RESTRICTION_HTML });
+            }
+          });
+        },
+      },
+    );
+    assert.equal(restrictionOutcome.summary.manualReviewRequired, true);
+    assert.equal(restrictionOutcome.summary.processed, 1);
+    const restrRow = restrictionOutcome.results.find((r) => r.rowNumber === 6);
+    assert.equal(restrRow.newStatus, 'Manual Review Required');
+    assert.ok(restrRow.screenshotPath);
+
+    // 4. Pause & Resume between profiles + Batch cap maxBatchLimit=20
+    let pausedOnce = false;
+    let sawPaused = false;
+    const pauseOutcome = await runOutreachBatch(
+      Array.from({ length: 22 }, (_, i) => ({
+        rowNumber: i + 2,
+        Person: `Batch User ${i + 1}`,
+        'LinkedIn URL': `https://www.linkedin.com/in/batch-user-${i + 1}/`,
+        'Suggested LinkedIn opener': 'Hi!',
+        'Outreach status (editable)': 'Not Connected',
+      })),
+      {
+        dryRun: true,
+        headless: true,
+        disableHistory: true,
+        maxPerRun: 50,
+        maxBatchLimit: 20,
+        minDelayMs: 20,
+        maxDelayMs: 20,
+        minActionDelayMs: 10,
+        maxActionDelayMs: 20,
+        profileDir,
+        runsDir,
+        waitWhilePaused: async () => {
+          if (pausedOnce) {
+            sawPaused = true;
+            await new Promise((r) => setTimeout(r, 80));
+            pausedOnce = false;
+          }
+          return 'resume';
+        },
+        onProgress: (evt) => {
+          if (evt.type === 'row_done' && evt.result.rowNumber === 2) {
+            pausedOnce = true;
+          }
+        },
+        onContextCreated: async (context) => {
+          await context.route('https://www.linkedin.com/**', async (route) => {
+            const url = route.request().url();
+            if (url === 'https://www.linkedin.com/feed/') {
+              await route.fulfill({ status: 200, contentType: 'text/html', body: '<html><body>Feed</body></html>' });
+            } else {
+              await route.fulfill({ status: 200, contentType: 'text/html', body: PENDING_HTML });
+            }
+          });
+        },
+      },
+    );
+    assert.equal(sawPaused, true);
+    assert.equal(pauseOutcome.summary.processed, 20);
+    assert.equal(pauseOutcome.summary.statusCounts.deferred, 2);
+
+    // 5. Security warning on /feed/ pauses immediately before visiting any profile, AND post-Send restriction alert pauses cleanly
+    const feedBlockedVisited = [];
+    const feedPauseOutcome = await runOutreachBatch(
+      [
+        {
+          rowNumber: 2,
+          Person: 'Never Visit',
+          'LinkedIn URL': 'https://www.linkedin.com/in/never-visit/',
+          'Suggested LinkedIn opener': 'Hi!',
+          'Outreach status (editable)': 'Not Connected',
+        },
+      ],
+      {
+        dryRun: true,
+        headless: true,
+        disableHistory: true,
+        minActionDelayMs: 10,
+        maxActionDelayMs: 20,
+        profileDir,
+        runsDir,
+        onContextCreated: async (context) => {
+          await context.route('https://www.linkedin.com/**', async (route) => {
+            const url = route.request().url();
+            feedBlockedVisited.push(url);
+            await route.fulfill({ status: 200, contentType: 'text/html', body: SECURITY_CAPTCHA_HTML });
+          });
+        },
+      },
+    );
+    assert.equal(feedPauseOutcome.summary.manualReviewRequired, true);
+    assert.equal(feedPauseOutcome.summary.processed, 0);
+    assert.equal(feedBlockedVisited.includes('https://www.linkedin.com/in/never-visit/'), false);
+
+    const POST_SEND_WARNING_HTML = buildProfilePage(`
+      <h1>Post Send Warning</h1>
+      <a href="#" aria-label="Invite Post Send Warning to connect" id="conn-btn">Connect</a>
+      <script>
+        document.getElementById('conn-btn').addEventListener('click', (e) => {
+          e.preventDefault();
+          const dlg = document.createElement('dialog');
+          dlg.setAttribute('open', '');
+          dlg.innerHTML = '<textarea name="message"></textarea><button type="button" id="send-btn">Send</button>';
+          document.body.appendChild(dlg);
+          document.getElementById('send-btn').addEventListener('click', () => {
+            dlg.remove();
+            const alert = document.createElement('div');
+            alert.setAttribute('role', 'alert');
+            alert.textContent = "You've reached the weekly invitation limit.";
+            document.body.appendChild(alert);
+          });
+        });
+      </script>
+    `);
+
+    const postSendOutcome = await runOutreachBatch(
+      [
+        {
+          rowNumber: 2,
+          Person: 'Post Send User',
+          'LinkedIn URL': 'https://www.linkedin.com/in/post-send-user/',
+          'Suggested LinkedIn opener': 'Hi Post Send!',
+          'Outreach status (editable)': 'Not Connected',
+        },
+        {
+          rowNumber: 3,
+          Person: 'Queued Next',
+          'LinkedIn URL': 'https://www.linkedin.com/in/queued-next/',
+          'Suggested LinkedIn opener': 'Hi!',
+          'Outreach status (editable)': 'Not Connected',
+        },
+      ],
+      {
+        dryRun: false,
+        headless: true,
+        disableHistory: true,
+        minDelayMs: 20,
+        maxDelayMs: 20,
+        minActionDelayMs: 10,
+        maxActionDelayMs: 20,
+        profileDir,
+        runsDir,
+        onContextCreated: async (context) => {
+          await context.route('https://www.linkedin.com/**', async (route) => {
+            const url = route.request().url();
+            if (url === 'https://www.linkedin.com/feed/') {
+              await route.fulfill({ status: 200, contentType: 'text/html', body: '<html><body>Feed</body></html>' });
+            } else {
+              await route.fulfill({ status: 200, contentType: 'text/html', body: POST_SEND_WARNING_HTML });
+            }
+          });
+        },
+      },
+    );
+    assert.equal(postSendOutcome.summary.manualReviewRequired, true);
+    assert.equal(postSendOutcome.summary.processed, 1);
+    assert.equal(postSendOutcome.results.find((r) => r.rowNumber === 2).newStatus, 'Manual Review Required');
+
+    // 6. Authwall URL redirect triggers manual review pause cleanly without proceeding
+    const authwallOutcome = await runOutreachBatch(
+      [
+        {
+          rowNumber: 2,
+          Person: 'Authwall User',
+          'LinkedIn URL': 'https://www.linkedin.com/in/authwall-user/',
+          'Suggested LinkedIn opener': 'Hi!',
+          'Outreach status (editable)': 'Not Connected',
+        },
+      ],
+      {
+        dryRun: true,
+        headless: true,
+        disableHistory: true,
+        minActionDelayMs: 10,
+        maxActionDelayMs: 20,
+        profileDir,
+        runsDir,
+        onContextCreated: async (context) => {
+          await context.route('https://www.linkedin.com/**', async (route) => {
+            const url = route.request().url();
+            if (url === 'https://www.linkedin.com/feed/') {
+              await route.fulfill({ status: 200, contentType: 'text/html', body: '<html><body>Feed</body></html>' });
+            } else if (url.includes('authwall-user')) {
+              await route.fulfill({
+                status: 200,
+                contentType: 'text/html',
+                body: '<html><head><script>window.history.replaceState(null, "", "/authwall");</script></head><body><h1>Sign in to view profile</h1></body></html>',
+              });
+            } else {
+              await route.fulfill({ status: 200, contentType: 'text/html', body: '<html><body>Join LinkedIn</body></html>' });
+            }
+          });
+        },
+      },
+    );
+    assert.equal(authwallOutcome.summary.manualReviewRequired, true);
+    assert.equal(authwallOutcome.results.find((r) => r.rowNumber === 2).newStatus, 'Manual Review Required');
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('runOutreachBatch supports note-quota Send-without-a-note fallback, post-acceptance original DM delivery, duplicate DM prevention, and messaging-limit review pauses (mocked)', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'li-fallback-dm-e2e-'));
+  const profileDir = path.join(tmpRoot, 'brave-profile');
+  const runsDir = path.join(tmpRoot, 'runs');
+
+  // Fixture: Connect opens modal with Add a note & Send without a note; clicking Add a note triggers upsell; closing & re-clicking Connect allows Send without a note!
+  const QUOTA_FALLBACK_HTML = buildProfilePage(`
+    <h1>Fallback Prospect</h1>
+    <a href="#" aria-label="Invite Fallback Prospect to connect" id="conn-btn">Connect</a>
+    <script>
+      window.noNoteSentCount = 0;
+      document.getElementById('conn-btn').addEventListener('click', (e) => {
+        e.preventDefault();
+        const existing = document.querySelector('dialog[open]');
+        if (existing) existing.remove();
+        const dlg = document.createElement('dialog');
+        dlg.setAttribute('open', '');
+        dlg.innerHTML = \`
+          <h2>Add a note to your invitation?</h2>
+          <button type="button" id="add-note">Add a note</button>
+          <button type="button" id="send-no-note">Send without a note</button>
+        \`;
+        document.body.appendChild(dlg);
+        document.getElementById('add-note').addEventListener('click', () => {
+          dlg.innerHTML = \`
+            <h2>Send unlimited personalized invites with Premium</h2>
+            <p>You've used all your monthly custom invites.</p>
+            <button type="button" aria-label="Dismiss" id="dismiss-upsell">×</button>
+          \`;
+          document.getElementById('dismiss-upsell').addEventListener('click', () => dlg.remove());
+        });
+        document.getElementById('send-no-note').addEventListener('click', () => {
+          window.noNoteSentCount += 1;
+          dlg.remove();
+          document.getElementById('conn-btn').outerHTML = '<button type="button" aria-label="Pending, click to withdraw">Pending</button>';
+        });
+      });
+    </script>
+  `);
+
+  function buildAcceptedDmPage({ existingMessages = [], failWithMessagingLimit = false } = {}) {
+    const msgsHtml = existingMessages
+      .map((m) => `<p class="msg-s-event-listitem__body">${m}</p>`)
+      .join('');
+    return buildProfilePage(`
+      <h1>Accepted Prospect</h1>
+      <span>1st</span>
+      <button type="button" aria-label="Message Accepted Prospect" id="msg-btn">Message</button>
+      <script>
+        window.sentDms = [];
+        document.getElementById('msg-btn').addEventListener('click', () => {
+          const dlg = document.createElement('dialog');
+          dlg.setAttribute('open', '');
+          dlg.className = 'msg-overlay-conversation-bubble';
+          dlg.innerHTML = \`
+            <div class="thread">${msgsHtml}</div>
+            <div contenteditable="true" role="textbox" class="msg-form__contenteditable" id="dm-box"></div>
+            <button type="button" id="dm-send" disabled>Send</button>
+          \`;
+          document.body.appendChild(dlg);
+          const box = document.getElementById('dm-box');
+          const send = document.getElementById('dm-send');
+          box.addEventListener('input', () => {
+            send.disabled = box.textContent.trim().length === 0;
+          });
+          send.addEventListener('click', () => {
+            const text = box.textContent;
+            window.sentDms.push(text);
+            ${
+              failWithMessagingLimit
+                ? `const alert = document.createElement('div');
+                   alert.setAttribute('role', 'alert');
+                   alert.textContent = "You've reached the messaging limit for today.";
+                   document.body.appendChild(alert);`
+                : `const p = document.createElement('p');
+                   p.className = 'msg-s-event-listitem__body';
+                   p.textContent = text;
+                   dlg.querySelector('.thread').appendChild(p);`
+            }
+          });
+        });
+      </script>
+    `);
+  }
+
+  const originalMessage = 'Hi Fallback, exact personalized message that must remain untouched!';
+  const rows = [
+    {
+      rowNumber: 8,
+      ID: '501',
+      Person: 'Fallback One',
+      'LinkedIn URL': 'https://www.linkedin.com/in/fallback-one/',
+      'Suggested LinkedIn opener': originalMessage,
+      'Outreach status (editable)': 'Not contacted / verify prior status',
+    },
+    {
+      rowNumber: 9,
+      ID: '502',
+      Person: 'Fallback Two',
+      'LinkedIn URL': 'https://www.linkedin.com/in/fallback-two/',
+      'Suggested LinkedIn opener': originalMessage,
+      'Outreach status (editable)': 'Not contacted / verify prior status',
+    },
+  ];
+
+  try {
+    // Stage 1: Monthly note quota reached -> sends without a note across the whole batch (does NOT halt!)
+    const stage1Events = [];
+    const stage1 = await runOutreachBatch(rows, {
+      dryRun: false,
+      headless: true,
+      maxPerRun: 5,
+      maxNoteLength: 200,
+      fallbackSendWithoutNote: true,
+      minDelayMs: 20,
+      maxDelayMs: 20,
+      minActionDelayMs: 10,
+      maxActionDelayMs: 20,
+      profileDir,
+      runsDir,
+      onProgress: (evt) => stage1Events.push(evt),
+      onContextCreated: async (context) => {
+        await context.route('https://www.linkedin.com/**', async (route) => {
+          const url = route.request().url();
+          if (url === 'https://www.linkedin.com/feed/') {
+            await route.fulfill({ status: 200, contentType: 'text/html', body: '<html><body>Feed</body></html>' });
+          } else {
+            await route.fulfill({ status: 200, contentType: 'text/html', body: QUOTA_FALLBACK_HTML });
+          }
+        });
+      },
+    });
+
+    assert.equal(stage1.summary.haltedReason, null);
+    assert.equal(stage1.summary.processed, 2);
+    assert.equal(stage1.summary.statusCounts.sentWithoutNote, 2);
+    assert.equal(stage1Events.some((e) => e.type === 'note_quota_fallback'), true);
+    assert.equal(stage1.results[0].newStatus, 'Pending - No Note');
+    assert.equal(stage1.results[0].requestStatus, 'Sent (No Note)');
+    assert.equal(stage1.results[0].followUpStatus, 'Awaiting Acceptance');
+    assert.equal(stage1.results[1].newStatus, 'Pending - No Note');
+
+    // Stage 2: Re-run read-only rows -> Row 8 still Pending (waits), Row 9 Accepted -> sends exact unmodified DM!
+    let capturedDmSent = [];
+    const stage2 = await runOutreachBatch(rows, {
+      dryRun: false,
+      headless: true,
+      maxPerRun: 5,
+      maxNoteLength: 200,
+      minDelayMs: 20,
+      maxDelayMs: 20,
+      minActionDelayMs: 10,
+      maxActionDelayMs: 20,
+      profileDir,
+      runsDir,
+      onContextCreated: async (context) => {
+        context.on('page', (p) => {
+          p.on('close', () => {});
+        });
+        await context.route('https://www.linkedin.com/**', async (route) => {
+          const url = route.request().url();
+          if (url === 'https://www.linkedin.com/feed/') {
+            await route.fulfill({ status: 200, contentType: 'text/html', body: '<html><body>Feed</body></html>' });
+          } else if (url.includes('fallback-one')) {
+            await route.fulfill({ status: 200, contentType: 'text/html', body: PENDING_HTML });
+          } else if (url.includes('fallback-two')) {
+            await route.fulfill({ status: 200, contentType: 'text/html', body: buildAcceptedDmPage() });
+          } else {
+            await route.fulfill({ status: 404, contentType: 'text/html', body: 'Not found' });
+          }
+        });
+      },
+      onProgress: async (evt) => {
+        if (evt.type === 'row_done' && evt.result.rowNumber === 9) {
+          capturedDmSent.push(evt.result);
+        }
+      },
+    });
+
+    assert.equal(stage2.summary.haltedReason, null);
+    assert.equal(stage2.summary.processed, 2);
+    const s2r8 = stage2.results.find((r) => r.rowNumber === 8);
+    const s2r9 = stage2.results.find((r) => r.rowNumber === 9);
+    assert.equal(s2r8.newStatus, 'Pending - No Note');
+    assert.equal(s2r8.followUpStatus, 'Awaiting Acceptance');
+    assert.equal(s2r9.newStatus, 'Message Sent');
+    assert.equal(s2r9.messageSent, true);
+    assert.equal(stage2.summary.statusCounts.messagesSent, 1);
+
+    // Stage 3: Re-run Row 9 again -> blocked BEFORE opening browser (duplicate DM prevented!)
+    // Also test Row 8 already having the exact message in live thread + messaging limit alert pause!
+    const visitedStage3 = [];
+    const stage3 = await runOutreachBatch(
+      [
+        rows[1],
+        {
+          rowNumber: 10,
+          Person: 'Thread Duplicate User',
+          'LinkedIn URL': 'https://www.linkedin.com/in/thread-dup-user/',
+          'Suggested LinkedIn opener': originalMessage,
+          'Outreach status (editable)': 'Accepted - Follow-up Needed',
+        },
+        {
+          rowNumber: 11,
+          Person: 'Messaging Limit User',
+          'LinkedIn URL': 'https://www.linkedin.com/in/msg-limit-user/',
+          'Suggested LinkedIn opener': 'Hi Limit!',
+          'Outreach status (editable)': 'Accepted - Follow-up Needed',
+        },
+      ],
+      {
+        dryRun: false,
+        headless: true,
+        maxPerRun: 5,
+        maxNoteLength: 200,
+        minDelayMs: 20,
+        maxDelayMs: 20,
+        minActionDelayMs: 10,
+        maxActionDelayMs: 20,
+        profileDir,
+        runsDir,
+        onContextCreated: async (context) => {
+          await context.route('https://www.linkedin.com/**', async (route) => {
+            const url = route.request().url();
+            visitedStage3.push(url);
+            if (url === 'https://www.linkedin.com/feed/') {
+              await route.fulfill({ status: 200, contentType: 'text/html', body: '<html><body>Feed</body></html>' });
+            } else if (url.includes('thread-dup-user')) {
+              await route.fulfill({
+                status: 200,
+                contentType: 'text/html',
+                body: buildAcceptedDmPage({ existingMessages: [originalMessage] }),
+              });
+            } else if (url.includes('msg-limit-user')) {
+              await route.fulfill({
+                status: 200,
+                contentType: 'text/html',
+                body: buildAcceptedDmPage({ failWithMessagingLimit: true }),
+              });
+            } else {
+              await route.fulfill({ status: 404, contentType: 'text/html', body: 'Not found' });
+            }
+          });
+        },
+      },
+    );
+
+    assert.equal(visitedStage3.includes('https://www.linkedin.com/in/fallback-two/'), false);
+    const s3r9 = stage3.results.find((r) => r.rowNumber === 9);
+    assert.equal(s3r9.newStatus, 'Message Sent');
+    assert.match(s3r9.note, /duplicate prevented/i);
+
+    const s3r10 = stage3.results.find((r) => r.rowNumber === 10);
+    assert.equal(s3r10.newStatus, 'Message Sent');
+    assert.equal(s3r10.followUpStatus, 'Already Messaged');
+    assert.match(s3r10.note, /already exists in LinkedIn chat thread/i);
+
+    const s3r11 = stage3.results.find((r) => r.rowNumber === 11);
+    assert.equal(s3r11.newStatus, 'Manual Review Required');
+    assert.equal(stage3.summary.manualReviewRequired, true);
+    // Stage 3 did not send a new DM (Row 9 blocked by local history, Row 10 already in thread, Row 11 hit limit)
+    assert.equal(stage3.summary.statusCounts.messagesSent, 0);
+
+    // Stage 4: Missing "Add a note" with "Send without a note" + "Try Premium" upsell falls back cleanly;
+    // multiline TipTap DM preserves newlines with Shift+Enter without premature Enter submission;
+    // CAPTCHA resuming onto /feed/ navigates automatically back to the target profile!
+    const NO_ADD_NOTE_UPSELL_HTML = buildProfilePage(`
+      <h1>Direct No-Note Upsell</h1>
+      <a href="#" aria-label="Invite Direct No-Note Upsell to connect" id="conn-btn">Connect</a>
+      <script>
+        document.getElementById('conn-btn').addEventListener('click', (e) => {
+          e.preventDefault();
+          const dlg = document.createElement('dialog');
+          dlg.setAttribute('open', '');
+          dlg.innerHTML = \`
+            <h2>Try Premium to personalize your invitation</h2>
+            <button type="button" id="send-no-note">Send without a note</button>
+          \`;
+          document.body.appendChild(dlg);
+          document.getElementById('send-no-note').addEventListener('click', () => {
+            dlg.remove();
+            document.getElementById('conn-btn').outerHTML = '<button type="button" aria-label="Pending">Pending</button>';
+          });
+        });
+      </script>
+    `);
+
+    const MULTILINE_ENTER_SEND_DM_HTML = buildProfilePage(`
+      <h1>Multiline DM Prospect</h1>
+      <span>1st</span>
+      <button type="button" aria-label="Message Multiline DM Prospect" id="msg-btn">Message</button>
+      <script>
+        window.prematureEnterSubmit = false;
+        window.dmTextCaptured = '';
+        document.getElementById('msg-btn').addEventListener('click', () => {
+          const dlg = document.createElement('dialog');
+          dlg.setAttribute('open', '');
+          dlg.className = 'msg-overlay-conversation-bubble';
+          dlg.innerHTML = \`
+            <div contenteditable="true" role="textbox" class="msg-form__contenteditable" id="dm-box"></div>
+            <button type="button" id="dm-send" disabled>Send</button>
+          \`;
+          document.body.appendChild(dlg);
+          const box = document.getElementById('dm-box');
+          const send = document.getElementById('dm-send');
+          box.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && !e.shiftKey) {
+              console.error('PREMATURE_ENTER_SUBMIT');
+              window.prematureEnterSubmit = true;
+            }
+          });
+          // Simulate TipTap ignoring direct fill (only typing enables Send)
+          box.addEventListener('keyup', () => {
+            send.disabled = box.textContent.trim().length === 0;
+          });
+          send.addEventListener('click', () => {
+            window.dmTextCaptured = box.innerText;
+          });
+        });
+      </script>
+    `);
+
+    let captchaCleared = false;
+    let enterPressedPrematurely = false;
+    let stage4Context = null;
+    const stage4 = await runOutreachBatch(
+      [
+        {
+          rowNumber: 12,
+          Person: 'Redirect Return User',
+          'LinkedIn URL': 'https://www.linkedin.com/in/redirect-return-user/',
+          'Suggested LinkedIn opener': 'Hi Return!',
+          'Outreach status (editable)': 'Not contacted / verify prior status',
+        },
+        {
+          rowNumber: 13,
+          Person: 'Direct No-Note User',
+          'LinkedIn URL': 'https://www.linkedin.com/in/direct-no-note-user/',
+          'Suggested LinkedIn opener': 'Hi there!',
+          'Outreach status (editable)': 'Not contacted / verify prior status',
+        },
+        {
+          rowNumber: 14,
+          Person: 'Multiline DM User',
+          'LinkedIn URL': 'https://www.linkedin.com/in/multiline-dm-user/',
+          'Suggested LinkedIn opener': 'Hi Line One\nSecond line exact!',
+          'Outreach status (editable)': 'Accepted - Follow-up Needed',
+        },
+      ],
+      {
+        dryRun: true,
+        headless: true,
+        disableHistory: true,
+        maxPerRun: 5,
+        minDelayMs: 20,
+        maxDelayMs: 20,
+        minActionDelayMs: 10,
+        maxActionDelayMs: 20,
+        profileDir,
+        runsDir,
+        onManualReviewRequired: async () => {
+          captchaCleared = true;
+          const activePage = stage4Context?.pages?.()[0];
+          if (activePage) {
+            await activePage.goto('https://www.linkedin.com/feed/', { waitUntil: 'domcontentloaded' });
+          }
+          return 'resume';
+        },
+        onContextCreated: async (context) => {
+          stage4Context = context;
+          context.on('page', (p) => {
+            p.on('console', (msg) => {
+              if (msg.text().includes('PREMATURE_ENTER_SUBMIT')) {
+                enterPressedPrematurely = true;
+              }
+            });
+          });
+          await context.route('https://www.linkedin.com/**', async (route) => {
+            const url = route.request().url();
+            if (url === 'https://www.linkedin.com/feed/') {
+              await route.fulfill({ status: 200, contentType: 'text/html', body: '<html><body>Feed</body></html>' });
+            } else if (url.includes('direct-no-note-user')) {
+              await route.fulfill({ status: 200, contentType: 'text/html', body: NO_ADD_NOTE_UPSELL_HTML });
+            } else if (url.includes('multiline-dm-user')) {
+              await route.fulfill({ status: 200, contentType: 'text/html', body: MULTILINE_ENTER_SEND_DM_HTML });
+            } else if (url.includes('redirect-return-user')) {
+              if (!captchaCleared) {
+                // Land on /checkpoint/challenge first, then when resumed our bot must navigate back to redirect-return-user
+                await route.fulfill({
+                  status: 200,
+                  contentType: 'text/html',
+                  body: '<html><head><script>window.history.replaceState(null, "", "/feed/");</script></head><body><p>Let\'s do a quick security check</p></body></html>',
+                });
+              } else {
+                await route.fulfill({ status: 200, contentType: 'text/html', body: DIRECT_CONNECT_HTML });
+              }
+            } else {
+              await route.fulfill({ status: 404, contentType: 'text/html', body: 'Not found' });
+            }
+          });
+        },
+      },
+    );
+
+    const s4r12 = stage4.results.find((r) => r.rowNumber === 12);
+    const s4r13 = stage4.results.find((r) => r.rowNumber === 13);
+    const s4r14 = stage4.results.find((r) => r.rowNumber === 14);
+    assert.equal(s4r12.requestStatus, 'Dry Run - Ready');
+    assert.equal(s4r13.requestStatus, 'Dry Run - Ready (No Note)');
+    assert.equal(s4r14.requestStatus, 'Dry Run - DM Ready');
+    assert.equal(enterPressedPrematurely, false);
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }

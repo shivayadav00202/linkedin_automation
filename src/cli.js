@@ -1,5 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import readline from 'node:readline/promises';
+import { fileURLToPath } from 'node:url';
+import { stdin as inputStream, stdout as outputStream } from 'node:process';
 import { DEFAULT_CONFIG } from './config.js';
 import { loadInputSource } from './sheets-io.js';
 import { summarizeValidationReport, validateAndDedupeRows } from './validation.js';
@@ -9,7 +12,7 @@ import {
   syncSingleRowToGoogleSheet,
 } from './gsheets-bridge.js';
 
-function parsePositiveInt(raw, flagName, min = 1) {
+export function parsePositiveInt(raw, flagName, min = 1) {
   const num = Number(raw);
   if (!Number.isFinite(num) || !Number.isInteger(num) || num < min) {
     throw new Error(`Invalid value "${raw}" for ${flagName}: expected an integer >= ${min}`);
@@ -17,13 +20,15 @@ function parsePositiveInt(raw, flagName, min = 1) {
   return num;
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const [command = 'help', ...rest] = argv;
   const flags = {
     input: DEFAULT_CONFIG.defaultInputPath,
     sheet: null,
     sheetName: null,
     summaryOnly: false,
+    requireApproval: DEFAULT_CONFIG.requireApproval,
+    fallbackSendWithoutNote: DEFAULT_CONFIG.fallbackSendWithoutNote,
     sync: true,
     switchAccount: false,
     browser: DEFAULT_CONFIG.browser,
@@ -32,6 +37,8 @@ function parseArgs(argv) {
     maxNoteLength: DEFAULT_CONFIG.maxNoteLength,
     minDelayMs: DEFAULT_CONFIG.minDelayMs,
     maxDelayMs: DEFAULT_CONFIG.maxDelayMs,
+    minActionDelayMs: DEFAULT_CONFIG.minActionDelayMs,
+    maxActionDelayMs: DEFAULT_CONFIG.maxActionDelayMs,
   };
 
   const requireNext = (flag) => {
@@ -52,6 +59,10 @@ function parseArgs(argv) {
       flags.sheetName = requireNext('--sheet-name');
     } else if (arg === '--summary-only') {
       flags.summaryOnly = true;
+    } else if (arg === '--require-approval' || arg === '--manual-approval') {
+      flags.requireApproval = true;
+    } else if (arg === '--no-fallback-without-note') {
+      flags.fallbackSendWithoutNote = false;
     } else if (arg === '--browser') {
       flags.browser = requireNext('--browser');
     } else if (arg === '--switch') {
@@ -65,13 +76,20 @@ function parseArgs(argv) {
     } else if (arg === '--dry-run') {
       flags.dryRun = true;
     } else if (arg === '--max') {
-      flags.maxPerRun = parsePositiveInt(requireNext('--max'), '--max', 1);
+      flags.maxPerRun = Math.min(
+        DEFAULT_CONFIG.maxBatchLimit,
+        parsePositiveInt(requireNext('--max'), '--max', 1),
+      );
     } else if (arg === '--max-note-chars') {
       flags.maxNoteLength = parsePositiveInt(requireNext('--max-note-chars'), '--max-note-chars', 20);
     } else if (arg === '--min-delay') {
       flags.minDelayMs = parsePositiveInt(requireNext('--min-delay'), '--min-delay', 1) * 1000;
     } else if (arg === '--max-delay') {
       flags.maxDelayMs = parsePositiveInt(requireNext('--max-delay'), '--max-delay', 1) * 1000;
+    } else if (arg === '--min-action-delay') {
+      flags.minActionDelayMs = parsePositiveInt(requireNext('--min-action-delay'), '--min-action-delay', 0);
+    } else if (arg === '--max-action-delay') {
+      flags.maxActionDelayMs = parsePositiveInt(requireNext('--max-action-delay'), '--max-action-delay', 0);
     } else if (arg.startsWith('-')) {
       throw new Error(`Unknown option: ${arg}`);
     }
@@ -79,6 +97,9 @@ function parseArgs(argv) {
 
   if (flags.maxDelayMs < flags.minDelayMs) {
     flags.maxDelayMs = flags.minDelayMs;
+  }
+  if (flags.maxActionDelayMs < flags.minActionDelayMs) {
+    flags.maxActionDelayMs = flags.minActionDelayMs;
   }
 
   return { command, flags };
@@ -103,11 +124,82 @@ Options:
   --dry-run               Prepare note and screenshot, cancel before Send (default)
   --live                  Actually click Send on eligible profiles
   --no-sync               Disable automatic per-row Google Sheet updates during --live --sheet
-  --max <n>               Max eligible profiles per run (default: ${DEFAULT_CONFIG.maxPerRun})
+  --require-approval         Pause before each invite/preview and prompt for manual approval
+  --no-fallback-without-note Halt instead of sending without a note when note quota is reached
+  --max <n>               Max eligible profiles per batch (default: ${DEFAULT_CONFIG.maxPerRun}, max: ${DEFAULT_CONFIG.maxBatchLimit})
   --max-note-chars <n>    Max personalized note characters (default: ${DEFAULT_CONFIG.maxNoteLength})
   --min-delay <sec>       Min seconds between profiles (default: ${DEFAULT_CONFIG.minDelayMs / 1000})
   --max-delay <sec>       Max seconds between profiles (default: ${DEFAULT_CONFIG.maxDelayMs / 1000})
 `);
+}
+
+export function createCliPrompters({
+  input = inputStream,
+  output = outputStream,
+  allowNonTty = false,
+} = {}) {
+  const canPrompt = () => Boolean((input?.isTTY || allowNonTty) && !input?.readableEnded && !input?.destroyed);
+
+  const askQuestionSafe = (rl, promptText) =>
+    Promise.race([
+      rl.question(promptText),
+      new Promise((resolve) => {
+        rl.once('close', () => resolve(''));
+      }),
+    ]);
+
+  const promptCliApproval = async (proposal) => {
+    if (!canPrompt()) return 'stop';
+    const rl = readline.createInterface({ input, output });
+    try {
+      const stageLabel =
+        proposal.actionStage === 'send_follow_up_message'
+          ? 'Follow-up DM (post-acceptance)'
+          : proposal.actionStage === 'connect_without_note'
+            ? 'Connect without a note (note-quota fallback)'
+            : 'Connect with personalized note';
+      output.write('\n--- Manual Approval Required ---\n');
+      output.write(`Stage: ${stageLabel}\n`);
+      output.write(`Row #${proposal.rowNumber}: ${proposal.name} (${proposal.company || 'N/A'})\n`);
+      output.write(`URL: ${proposal.profileUrl}\n`);
+      output.write(
+        `Note (${proposal.personalizedMessage.length} chars): ${proposal.personalizedMessage}\n`,
+      );
+      if (proposal.screenshotPath) output.write(`Preview: ${proposal.screenshotPath}\n`);
+      const ans = (await askQuestionSafe(rl, 'Action: [a]pprove, [s]kip, [q]uit > '))
+        .trim()
+        .toLowerCase();
+      if (ans === 'a' || ans === 'approve' || ans === 'y' || ans === 'yes') return 'approve';
+      if (ans === 's' || ans === 'skip') return 'skip';
+      return 'stop';
+    } catch {
+      return 'stop';
+    } finally {
+      rl.close();
+    }
+  };
+
+  const promptCliSecurityReview = async (issue) => {
+    if (!canPrompt()) return 'stop';
+    const rl = readline.createInterface({ input, output });
+    try {
+      output.write('\n=== PAUSED: MANUAL REVIEW REQUIRED ===\n');
+      output.write(`Reason: ${issue.reason}\n`);
+      if (issue.screenshotPath) output.write(`Screenshot: ${issue.screenshotPath}\n`);
+      const ans = (
+        await askQuestionSafe(rl, 'Resolve in browser if safe, then enter [r]esume or [q]uit > ')
+      )
+        .trim()
+        .toLowerCase();
+      return ans === 'r' || ans === 'resume' ? 'resume' : 'stop';
+    } catch {
+      return 'stop';
+    } finally {
+      rl.close();
+    }
+  };
+
+  return { promptCliApproval, promptCliSecurityReview };
 }
 
 async function loadSource(flags) {
@@ -126,18 +218,26 @@ async function loadSource(flags) {
   };
 }
 
-async function main() {
-  const { command, flags } = parseArgs(process.argv.slice(2));
+export async function runCli(
+  argv = process.argv.slice(2),
+  {
+    input = inputStream,
+    output = outputStream,
+    allowNonTty = false,
+    batchRunner = null,
+  } = {},
+) {
+  const { command, flags } = parseArgs(argv);
 
   if (command === 'help' || command === '--help' || command === '-h') {
     printUsage();
-    return;
+    return { exitCode: 0 };
   }
 
   if (command === 'auth') {
     const { runInteractiveAuth } = await import('./linkedin-bot.js');
     await runInteractiveAuth({ switchAccount: flags.switchAccount, browser: flags.browser });
-    return;
+    return { exitCode: 0 };
   }
 
   if (command === 'validate') {
@@ -159,18 +259,25 @@ async function main() {
           }
         : { report }),
     };
-    console.log(JSON.stringify(payload, null, 2));
-    return;
+    output.write(`${JSON.stringify(payload, null, 2)}\n`);
+    return { exitCode: 0, payload };
   }
 
   if (command === 'run') {
-    const { runOutreachBatch } = await import('./linkedin-bot.js');
+    const runner = batchRunner || (await import('./linkedin-bot.js')).runOutreachBatch;
     const { rows, sheetMeta } = await loadSource(flags);
     const shouldAutoSync = Boolean(sheetMeta?.spreadsheetId && flags.sync && !flags.dryRun);
+    const { promptCliApproval, promptCliSecurityReview } = createCliPrompters({
+      input,
+      output,
+      allowNonTty,
+    });
 
-    const outcome = await runOutreachBatch(rows, {
+    const outcome = await runner(rows, {
       ...flags,
       writeBack: shouldAutoSync,
+      onApprovalRequired: flags.requireApproval ? promptCliApproval : undefined,
+      onManualReviewRequired: input?.isTTY || allowNonTty ? promptCliSecurityReview : undefined,
       onRowProcessed: shouldAutoSync
         ? (item) =>
             syncSingleRowToGoogleSheet({
@@ -181,11 +288,8 @@ async function main() {
             })
         : null,
     });
-    console.log(JSON.stringify(outcome, null, 2));
-    if (outcome.summary.haltedReason) {
-      process.exitCode = 2;
-    }
-    return;
+    output.write(`${JSON.stringify(outcome, null, 2)}\n`);
+    return { exitCode: outcome.summary.haltedReason ? 2 : 0, outcome };
   }
 
   if (command === 'sync') {
@@ -199,22 +303,36 @@ async function main() {
     }
     const sheetMeta = await loadGoogleSheet(flags.sheet);
     const pendingSync = (latest.results || []).filter((r) => r.sheetSynced !== true);
-    const syncOutcome = await syncResultsToGoogleSheet({
-      spreadsheetId: sheetMeta.spreadsheetId,
-      sheetTitle: sheetMeta.sheetTitle,
-      headers: sheetMeta.headers,
-      results: pendingSync,
-    });
-    console.log(JSON.stringify(syncOutcome, null, 2));
-    return;
+    let syncOutcome;
+    try {
+      syncOutcome = await syncResultsToGoogleSheet({
+        spreadsheetId: sheetMeta.spreadsheetId,
+        sheetTitle: sheetMeta.sheetTitle,
+        headers: sheetMeta.headers,
+        results: pendingSync,
+      });
+    } finally {
+      await fs.writeFile(latestPath, JSON.stringify(latest, null, 2), 'utf8').catch(() => {});
+    }
+    output.write(`${JSON.stringify(syncOutcome, null, 2)}\n`);
+    return { exitCode: 0, syncOutcome };
   }
 
   console.error(`Unknown command: ${command}`);
   printUsage();
-  process.exitCode = 1;
+  return { exitCode: 1 };
 }
 
-main().catch((err) => {
-  console.error(err.message || err);
-  process.exit(1);
-});
+const isMainModule =
+  process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMainModule) {
+  runCli(process.argv.slice(2))
+    .then(({ exitCode }) => {
+      if (exitCode) process.exitCode = exitCode;
+    })
+    .catch((err) => {
+      console.error(err.message || err);
+      process.exit(1);
+    });
+}

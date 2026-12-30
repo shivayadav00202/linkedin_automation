@@ -5,8 +5,15 @@ const SKIPPED_STATUSES = new Set([
   'pending',
   'connected',
   'sent',
+  'message sent',
   'skipped',
   'skipped - prior export',
+  'manual review required',
+]);
+
+const FOLLOW_UP_ELIGIBLE_STATUSES = new Set([
+  'pending - no note',
+  'accepted - follow-up needed',
 ]);
 
 /**
@@ -31,6 +38,7 @@ export function extractRelevantColumns(row = {}) {
         row.status,
     ),
     rawRequestStatus: str(row.connectionRequestStatus ?? row['Connection Request Status']),
+    rawFollowUpStatus: str(row.followUpStatus ?? row['Follow-up Status'] ?? row['DM Status']),
     rawPriorListStatus: str(row.previousListStatus ?? row['Previous list / outreach status']),
     rawMessage: str(
       row.personalizedMessage ??
@@ -124,10 +132,20 @@ export function normalizeStatus(rawStatus) {
   ) {
     return STATUS.NOT_CONNECTED;
   }
+  if (lower === 'pending - no note' || lower === 'sent (no note)') {
+    return STATUS.PENDING_NO_NOTE;
+  }
+  if (lower === 'accepted - follow-up needed') {
+    return STATUS.ACCEPTED_FOLLOW_UP_NEEDED;
+  }
+  if (lower === 'message sent' || lower === 'dm sent') {
+    return STATUS.MESSAGE_SENT;
+  }
   if (lower === 'skipped - prior export') return STATUS.SKIPPED_PRIOR_EXPORT;
   if (lower === 'skipped') return STATUS.SKIPPED;
   if (lower === 'failed') return STATUS.FAILED;
   if (lower === 'needs review') return STATUS.NEEDS_REVIEW;
+  if (lower === 'manual review required') return STATUS.MANUAL_REVIEW;
   if (lower === 'error') return STATUS.ERROR;
   if (lower === 'dry run - ready') return STATUS.DRY_RUN_READY;
 
@@ -135,13 +153,21 @@ export function normalizeStatus(rawStatus) {
 }
 
 /**
- * Decide whether a row should be visited by the browser automation.
+ * Decide whether a row should be visited by the browser automation and which workflow action it needs.
  * @param {string | undefined | null} rawStatus
- * @returns {{ eligible: boolean, canonicalStatus: string, reason?: string }}
+ * @returns {{ eligible: boolean, canonicalStatus: string, actionType?: 'connect' | 'follow_up_message', reason?: string }}
  */
 export function checkEligibility(rawStatus) {
   const canonicalStatus = normalizeStatus(rawStatus);
   const lower = canonicalStatus.toLowerCase();
+
+  if (FOLLOW_UP_ELIGIBLE_STATUSES.has(lower)) {
+    return {
+      eligible: true,
+      canonicalStatus,
+      actionType: 'follow_up_message',
+    };
+  }
 
   if (SKIPPED_STATUSES.has(lower)) {
     return {
@@ -152,7 +178,11 @@ export function checkEligibility(rawStatus) {
   }
 
   if (lower === 'not connected') {
-    return { eligible: true, canonicalStatus };
+    return {
+      eligible: true,
+      canonicalStatus,
+      actionType: 'connect',
+    };
   }
 
   return {
@@ -219,6 +249,7 @@ export function validateRow(row, index, options = {}) {
     rawUrl,
     rawStatus,
     rawRequestStatus,
+    rawFollowUpStatus,
     rawPriorListStatus,
     rawMessage,
   } = extractRelevantColumns(row);
@@ -232,29 +263,70 @@ export function validateRow(row, index, options = {}) {
     ...(priority ? { priority } : {}),
     rawStatus,
     previousRequestStatus: rawRequestStatus,
+    ...(rawFollowUpStatus ? { previousFollowUpStatus: rawFollowUpStatus } : {}),
     ...(rawPriorListStatus ? { previousListStatus: rawPriorListStatus } : {}),
     personalizedMessage: rawMessage,
   };
 
+  const followUpLower = rawFollowUpStatus.toLowerCase();
+  const baseStatus = normalizeStatus(rawStatus);
   const requestStatusLower = rawRequestStatus.toLowerCase();
+  const isFollowUpDoneLabel =
+    followUpLower === 'message sent' ||
+    followUpLower === 'already messaged' ||
+    followUpLower === 'skipped by operator' ||
+    (followUpLower === 'skipped' &&
+      (baseStatus === STATUS.ACCEPTED_FOLLOW_UP_NEEDED || baseStatus === STATUS.PENDING_NO_NOTE));
+
+  if (isFollowUpDoneLabel) {
+    return {
+      ...baseFields,
+      eligible: false,
+      valid: true,
+      ...(followUpLower === 'message sent' || followUpLower === 'already messaged'
+        ? { duplicateMessagePrevented: true }
+        : {}),
+      skipReason: `Follow-up status is already "${rawFollowUpStatus}"`,
+      previousStatus: baseStatus,
+      profileUrl: rawUrl,
+    };
+  }
+
+  const isNoNoteReqStatus =
+    requestStatusLower === 'sent (no note)' || requestStatusLower === 'already pending (no note)';
+  const isFollowUpPendingLabel =
+    followUpLower === 'awaiting acceptance' || followUpLower === 'follow-up needed';
+
   if (
-    requestStatusLower === 'sent' ||
-    requestStatusLower === 'already connected' ||
-    requestStatusLower === 'already pending' ||
-    requestStatusLower === 'skipped' ||
-    requestStatusLower === 'skipped - prior export'
+    baseStatus !== STATUS.PENDING_NO_NOTE &&
+    baseStatus !== STATUS.ACCEPTED_FOLLOW_UP_NEEDED &&
+    (requestStatusLower === 'sent' ||
+      requestStatusLower === 'already connected' ||
+      requestStatusLower === 'already pending' ||
+      requestStatusLower === 'message sent' ||
+      requestStatusLower === 'skipped' ||
+      requestStatusLower === 'skipped - prior export')
   ) {
     return {
       ...baseFields,
       eligible: false,
       valid: true,
       skipReason: `Request status is already "${rawRequestStatus}"`,
-      previousStatus: normalizeStatus(rawStatus),
+      previousStatus: baseStatus,
       profileUrl: rawUrl,
     };
   }
 
-  const eligibility = checkEligibility(rawStatus);
+  let effectiveStatusInput = rawStatus;
+  if ((isNoNoteReqStatus || isFollowUpPendingLabel) && !isFollowUpDoneLabel) {
+    if (baseStatus === STATUS.ACCEPTED) {
+      effectiveStatusInput = STATUS.ACCEPTED_FOLLOW_UP_NEEDED;
+    } else if (baseStatus === STATUS.NOT_CONNECTED || baseStatus === STATUS.PENDING) {
+      effectiveStatusInput = STATUS.PENDING_NO_NOTE;
+    }
+  }
+
+  const eligibility = checkEligibility(effectiveStatusInput);
   if (!eligibility.eligible) {
     return {
       ...baseFields,
@@ -316,6 +388,7 @@ export function validateRow(row, index, options = {}) {
     ...baseFields,
     eligible: true,
     valid: true,
+    actionType: eligibility.actionType || 'connect',
     previousStatus: eligibility.canonicalStatus,
     profileUrl: urlResult.normalizedUrl,
     personalizedMessage: msgResult.message,
@@ -324,18 +397,72 @@ export function validateRow(row, index, options = {}) {
 
 /**
  * Validate all rows and deduplicate repeated canonical LinkedIn profile URLs
- * so the same person is never contacted twice in a single batch.
+ * (plus optional prior local outreach history) so the same person is never contacted or messaged twice.
+ * Promotes `Not Connected` rows present in local history as `Pending - No Note` / `Accepted - Follow-up Needed`
+ * (with `messageSent: false`) into safe `follow_up_message` checks instead of re-sending invites.
  * @param {Array<Record<string, unknown>>} rows
- * @param {{ maxNoteLength?: number, allowEmptyNote?: boolean }} [options]
+ * @param {{ maxNoteLength?: number, allowEmptyNote?: boolean, outreachHistory?: Record<string, { status?: string, sentWithoutNote?: boolean, messageSent?: boolean, updatedAt?: string }> }} [options]
  */
 export function validateAndDedupeRows(rows, options = {}) {
   const seenUrls = new Map();
+  const history = options.outreachHistory || {};
+
   return rows.map((row, idx) => {
     const validated = validateRow(row, idx, options);
     const urlCheck = normalizeProfileUrl(validated.profileUrl);
     if (!urlCheck.valid) return validated;
 
     const canonicalUrl = urlCheck.canonicalUrl;
+    const historyEntry = history[canonicalUrl];
+
+    if (validated.eligible && historyEntry) {
+      if (historyEntry.messageSent || historyEntry.status === STATUS.MESSAGE_SENT) {
+        seenUrls.set(canonicalUrl, validated.rowNumber);
+        return {
+          ...validated,
+          eligible: false,
+          isDuplicate: true,
+          duplicateMessagePrevented: true,
+          duplicateHistoryStatus: STATUS.MESSAGE_SENT,
+          skipReason: 'Original personalized message already sent locally — duplicate prevented',
+        };
+      }
+
+      if (
+        historyEntry.sentWithoutNote ||
+        historyEntry.status === STATUS.PENDING_NO_NOTE ||
+        historyEntry.status === STATUS.ACCEPTED_FOLLOW_UP_NEEDED
+      ) {
+        if (seenUrls.has(canonicalUrl)) {
+          const firstRowNumber = seenUrls.get(canonicalUrl);
+          return {
+            ...validated,
+            eligible: false,
+            isDuplicate: true,
+            skipReason: `Duplicate profile URL (already in row #${firstRowNumber})`,
+          };
+        }
+        seenUrls.set(canonicalUrl, validated.rowNumber);
+        return {
+          ...validated,
+          actionType: 'follow_up_message',
+          previousStatus: historyEntry.status || STATUS.PENDING_NO_NOTE,
+          sentWithoutNote: true,
+        };
+      }
+
+      if (historyEntry.status === STATUS.PENDING || historyEntry.status === STATUS.ACCEPTED) {
+        seenUrls.set(canonicalUrl, validated.rowNumber);
+        return {
+          ...validated,
+          eligible: false,
+          isDuplicate: true,
+          duplicateHistoryStatus: historyEntry.status,
+          skipReason: `Already recorded locally as ${historyEntry.status} — skipped to prevent duplicate request`,
+        };
+      }
+    }
+
     if (seenUrls.has(canonicalUrl)) {
       const firstRowNumber = seenUrls.get(canonicalUrl);
       if (validated.eligible) {

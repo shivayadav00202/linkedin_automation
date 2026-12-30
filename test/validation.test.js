@@ -217,5 +217,113 @@ test('supports manager prospect list columns, prior-export skip, long-note revie
   assert.equal(report[4].eligible, false);
   assert.equal(report[4].isDuplicate, true);
   assert.match(report[4].skipReason, /row #179/);
+
+  const withHistory = validateAndDedupeRows(
+    [
+      {
+        rowNumber: 8,
+        Person: 'Alex Rivera',
+        'LinkedIn URL': 'http://www.linkedin.com/in/alex-rivera-example',
+        'Suggested LinkedIn opener': 'Hi Alex!',
+        'Outreach status (editable)': 'Not contacted / verify prior status',
+      },
+    ],
+    {
+      maxNoteLength: 200,
+      outreachHistory: {
+        'https://www.linkedin.com/in/alex-rivera-example/': {
+          status: STATUS.PENDING,
+          updatedAt: '2026-12-30T10:00:00.000Z',
+        },
+      },
+    },
+  );
+  assert.equal(withHistory[0].eligible, false);
+  assert.equal(withHistory[0].isDuplicate, true);
+  assert.match(withHistory[0].skipReason, /Already recorded locally as Pending/);
+});
+
+test('supports Pending - No Note follow-up promotion and prevents duplicate post-acceptance DMs', () => {
+  assert.equal(normalizeStatus('Pending - No Note'), STATUS.PENDING_NO_NOTE);
+  assert.equal(normalizeStatus('Sent (No Note)'), STATUS.PENDING_NO_NOTE);
+  assert.equal(normalizeStatus('Accepted - Follow-up Needed'), STATUS.ACCEPTED_FOLLOW_UP_NEEDED);
+  assert.equal(normalizeStatus('Message Sent'), STATUS.MESSAGE_SENT);
+
+  const followUpRow = checkEligibility('Pending - No Note');
+  assert.equal(followUpRow.eligible, true);
+  assert.equal(followUpRow.actionType, 'follow_up_message');
+
+  assert.equal(checkEligibility('Message Sent').eligible, false);
+
+  const sheetRows = [
+    {
+      rowNumber: 8,
+      Person: 'Alex Rivera',
+      'LinkedIn URL': 'http://www.linkedin.com/in/alex-rivera-example',
+      'Suggested LinkedIn opener': 'Hi Alex, exact message!',
+      'Outreach status (editable)': 'Not contacted / verify prior status',
+    },
+    {
+      rowNumber: 9,
+      Person: 'Jordan Patel',
+      'LinkedIn URL': 'http://www.linkedin.com/in/jordan-patel-example',
+      'Suggested LinkedIn opener': 'Hi Jordan, exact message!',
+      'Outreach status (editable)': 'Not contacted / verify prior status',
+    },
+  ];
+
+  const promoted = validateAndDedupeRows(sheetRows, {
+    maxNoteLength: 200,
+    outreachHistory: {
+      'https://www.linkedin.com/in/alex-rivera-example/': {
+        status: STATUS.PENDING_NO_NOTE,
+        sentWithoutNote: true,
+        messageSent: false,
+      },
+      'https://www.linkedin.com/in/jordan-patel-example/': {
+        status: STATUS.MESSAGE_SENT,
+        sentWithoutNote: true,
+        messageSent: true,
+      },
+    },
+  });
+
+  assert.equal(promoted[0].eligible, true);
+  assert.equal(promoted[0].actionType, 'follow_up_message');
+  assert.equal(promoted[0].sentWithoutNote, true);
+
+  assert.equal(promoted[1].eligible, false);
+  assert.equal(promoted[1].duplicateMessagePrevented, true);
+  assert.match(promoted[1].skipReason, /already sent locally/i);
+
+  // Google Sheet row manually set to Accepted while Connection Request Status = 'Sent (No Note)' (even without Follow-up Status column)
+  const acceptedNoFollowUpCol = validateRow(
+    {
+      rowNumber: 12,
+      Person: 'Manual Accepted User',
+      'LinkedIn URL': 'http://www.linkedin.com/in/manual-accepted-user',
+      'Outreach status (editable)': 'Accepted',
+      'Connection Request Status': 'Sent (No Note)',
+      'Suggested LinkedIn opener': 'Hi Manual, thanks for connecting!',
+    },
+    0,
+  );
+  assert.equal(acceptedNoFollowUpCol.eligible, true);
+  assert.equal(acceptedNoFollowUpCol.actionType, 'follow_up_message');
+  assert.equal(acceptedNoFollowUpCol.previousStatus, STATUS.ACCEPTED_FOLLOW_UP_NEEDED);
+
+  // If Follow-up Status says 'Skipped by operator', do not re-queue
+  const dmSkippedRow = validateRow(
+    {
+      rowNumber: 13,
+      Person: 'Skipped DM User',
+      'LinkedIn URL': 'http://www.linkedin.com/in/skipped-dm-user',
+      'Connection Status': 'Accepted - Follow-up Needed',
+      'Follow-up Status': 'Skipped by operator',
+      'Personalized Message': 'Hi there!',
+    },
+    0,
+  );
+  assert.equal(dmSkippedRow.eligible, false);
 });
 

@@ -129,6 +129,7 @@ export function buildColumnMap(headers = []) {
       'status',
     ),
     reqStatusColIdx: findIdx('connection request status', 'request status'),
+    followUpColIdx: findIdx('follow-up status', 'dm status'),
     notesColIdx: findIdx('notes', 'note', 'error reason', 'notes / error reason'),
     updatedColIdx: findIdx('last updated', 'updated at'),
   };
@@ -136,7 +137,15 @@ export function buildColumnMap(headers = []) {
 
 function isRateLimitError(err) {
   const text = `${err?.message || ''} ${err?.stderr || ''}`.toLowerCase();
-  return text.includes('429') || text.includes('ratelimitexceeded') || text.includes('rate_limit');
+  return (
+    text.includes('429') ||
+    text.includes('ratelimitexceeded') ||
+    text.includes('rate_limit') ||
+    text.includes('quota exceeded') ||
+    text.includes('too many requests') ||
+    text.includes('503') ||
+    text.includes('service unavailable')
+  );
 }
 
 async function runGsheetsCli(args, { maxRetries = 3 } = {}) {
@@ -144,7 +153,8 @@ async function runGsheetsCli(args, { maxRetries = 3 } = {}) {
   while (true) {
     try {
       const { stdout } = await execFileAsync('gsheets', args, {
-        timeout: 20_000,
+        timeout: 60_000,
+        maxBuffer: 50 * 1024 * 1024,
         windowsHide: true,
       });
       return stdout;
@@ -233,7 +243,7 @@ export function escapeCellValue(value) {
     .replace(/\|/g, ' ')
     .replace(/[\r\n]+/g, ' ')
     .trim();
-  return /^[=+]/.test(cleaned) ? `'${cleaned}` : cleaned;
+  return /^[=+\-@]/.test(cleaned) ? `'${cleaned}` : cleaned;
 }
 
 /**
@@ -272,10 +282,11 @@ export function planRowCellUpdates({
   if (item.deferred || String(item.note || '').startsWith('Deferred:')) return [];
   if (item.skippedBeforeVisit && !(allowPriorExportWrite && item.priorExportMatch)) return [];
   if (item.sheetSynced === true) return [];
-  if (!allowDryRunWrite && item.requestStatus === 'Dry Run - Ready') return [];
+  if (!allowDryRunWrite && String(item.requestStatus || '').startsWith('Dry Run -')) return [];
 
-  const { statusColIdx, reqStatusColIdx, notesColIdx, updatedColIdx } = buildColumnMap(headers);
-  if (statusColIdx === -1 && reqStatusColIdx === -1) {
+  const { statusColIdx, reqStatusColIdx, followUpColIdx, notesColIdx, updatedColIdx } =
+    buildColumnMap(headers);
+  if (statusColIdx === -1 && reqStatusColIdx === -1 && followUpColIdx === -1) {
     throw new Error(
       'Could not find "Connection Status", "Outreach status (editable)", or "Connection Request Status" column in sheet headers.',
     );
@@ -298,11 +309,19 @@ export function planRowCellUpdates({
     hasReqStatusCol: reqStatusColIdx !== -1,
   });
 
-  if (effectiveStatus && effectiveStatus !== 'Error' && effectiveStatus !== 'Needs Review') {
+  if (
+    effectiveStatus &&
+    effectiveStatus !== 'Error' &&
+    effectiveStatus !== 'Needs Review' &&
+    effectiveStatus !== 'Manual Review Required'
+  ) {
     pushCell(statusColIdx, effectiveStatus);
   }
-  if (item.requestStatus && item.requestStatus !== 'Dry Run - Ready') {
+  if (item.requestStatus && !String(item.requestStatus).startsWith('Dry Run -')) {
     pushCell(reqStatusColIdx, item.requestStatus);
+  }
+  if (item.followUpStatus && !String(item.followUpStatus).startsWith('Dry Run -')) {
+    pushCell(followUpColIdx, item.followUpStatus);
   }
   pushCell(notesColIdx, item.note);
   pushCell(updatedColIdx, item.updatedAt);
@@ -359,6 +378,11 @@ export async function syncResultsToGoogleSheet({
       allowPriorExportWrite,
       cliRunner,
     });
+    if (res.updates.length > 0) {
+      item.sheetSynced = true;
+      item.syncedCells = res.updatedCells;
+      delete item.sheetSyncError;
+    }
     updates.push(...res.updates);
   }
 
