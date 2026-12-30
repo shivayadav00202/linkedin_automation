@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.chrome-profile/
+.brave-profile/
+runs/
+data/*.local.json
+data/*.local.csv
+.env
+.env.*
+!.env.example
+*.log
+.DS_Store
+Thumbs.db
+
+

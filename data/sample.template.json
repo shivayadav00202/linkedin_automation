@@ -1,0 +1,21 @@
+[
+  {
+    "rowNumber": 2,
+    "LinkedIn Profile URL": "https://www.linkedin.com/in/example-person-1/",
+    "Connection Status": "Not Connected",
+    "Personalized Message": "Hi Alex, enjoyed your recent post on distributed systems and would love to connect!"
+  },
+  {
+    "rowNumber": 3,
+    "LinkedIn Profile URL": "https://www.linkedin.com/in/example-person-2/",
+    "Connection Status": "Pending",
+    "Personalized Message": "Hi Sam, would love to connect and share notes on developer tooling."
+  },
+  {
+    "rowNumber": 4,
+    "LinkedIn Profile URL": "https://www.linkedin.com/in/example-person-3/",
+    "Connection Status": "Accepted",
+    "Personalized Message": "Hi Priya, great connecting with you!"
+  }
+]
+

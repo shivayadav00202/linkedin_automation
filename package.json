@@ -1,0 +1,28 @@
+{
+  "name": "linkedin-connect-automation",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Hybrid LinkedIn connection automation with Playwright and Google Sheets handoff",
+  "scripts": {
+    "ui": "node src/server.js",
+    "ui:dev": "vite",
+    "build:ui": "vite build",
+    "auth": "node src/cli.js auth",
+    "validate": "node src/cli.js validate",
+    "dry-run": "node src/cli.js run --dry-run",
+    "run:live": "node src/cli.js run --live",
+    "sync": "node src/cli.js sync",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "playwright-core": "^1.52.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.4.1",
+    "vite": "^6.3.5"
+  }
+}
+
