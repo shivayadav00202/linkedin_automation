@@ -285,6 +285,8 @@ test('runOutreachBatch handles direct connect, More->TipTap, deduplication, stat
       'LinkedIn monthly personalized invitation limit reached (0 remaining)',
     );
     assert.equal(outcome.summary.processed, 6);
+    assert.equal(outcome.summary.statusCounts.sent, 2);
+    assert.equal(outcome.summary.statusCounts.alreadyPending, 2);
 
     const byRow = new Map(outcome.results.map((r) => [r.rowNumber, r]));
     assert.equal(byRow.get(2).skippedBeforeVisit, true);

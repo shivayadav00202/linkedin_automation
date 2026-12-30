@@ -1440,7 +1440,7 @@ export function summarizeRunResults(results = []) {
     ) {
       counts.messagesSent += 1;
     } else if (r.newStatus === STATUS.PENDING_NO_NOTE) {
-      if (r.requestStatus === 'Sent (No Note)') {
+      if (r.requestStatus === 'Sent (No Note)' && !r.skippedBeforeVisit && !r.isDuplicate) {
         counts.sent += 1;
         counts.sentWithoutNote += 1;
       }
@@ -1449,7 +1449,7 @@ export function summarizeRunResults(results = []) {
       counts.alreadyConnected += 1;
     } else if (r.newStatus === STATUS.ACCEPTED) counts.alreadyConnected += 1;
     else if (r.newStatus === STATUS.PENDING) {
-      if (r.requestStatus === 'Sent') counts.sent += 1;
+      if (r.requestStatus === 'Sent' && !r.skippedBeforeVisit && !r.isDuplicate) counts.sent += 1;
       else counts.alreadyPending += 1;
     } else if (r.requestStatus === STATUS.SKIPPED || r.newStatus === STATUS.SKIPPED) {
       counts.skipped += 1;
