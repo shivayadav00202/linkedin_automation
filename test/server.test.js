@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DEFAULT_CONFIG } from '../src/config.js';
 import { createAppServer } from '../src/server.js';
+import { buildSampleProspectWorkbook } from './fixtures/sample-workbook.js';
 
 test('HTTP API server handles status, CSV import, validation errors, screenshot security, and 0-eligible dry runs', async () => {
   const server = createAppServer({ port: 0 });
@@ -91,6 +92,24 @@ test('HTTP API server handles status, CSV import, validation errors, screenshot 
     const afterStatus = await (await fetch(`${baseUrl}/api/status`)).json();
     assert.equal(afterStatus.running, false);
     assert.equal(afterStatus.lastRun?.summary?.processed, 0);
+
+    // 7. Read-only .xlsx import endpoint parses Prospect workbook with Row-7 headers cleanly
+    const xlsxRes = await fetch(`${baseUrl}/api/sheets/import-xlsx`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        fileName: 'prospects.xlsx',
+        base64: buildSampleProspectWorkbook().toString('base64'),
+        maxNoteLength: 200,
+      }),
+    });
+    assert.equal(xlsxRes.status, 200);
+    const xlsxLoaded = await xlsxRes.json();
+    assert.equal(xlsxLoaded.readOnly, true);
+    assert.equal(xlsxLoaded.sheetTitle, 'Prospects');
+    assert.equal(xlsxLoaded.preview.total, 2);
+    assert.equal(xlsxLoaded.preview.eligible, 1);
+    assert.equal(xlsxLoaded.preview.skippedPriorExport, 1);
   } finally {
     await fs.rm(tempShotDir, { recursive: true, force: true }).catch(() => {});
     await new Promise((resolve) => server.close(resolve));

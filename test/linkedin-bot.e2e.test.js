@@ -573,3 +573,179 @@ test('runOutreachBatch respects shouldStop() mid-run without visiting remaining 
   }
 });
 
+test('runOutreachBatch enforces prior-export skips, flags >200-char notes without trimming, records Failed cleanly, and keeps writeBack off', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'li-prospect-rules-'));
+  const profileDir = path.join(tmpRoot, 'brave-profile');
+  const runsDir = path.join(tmpRoot, 'runs');
+  const visited = [];
+  let sheetWriteAttempted = 0;
+
+    const NO_TEXTAREA_HTML = buildProfilePage(`
+    <h1>Broken Modal Person</h1>
+    <a href="#" aria-label="Invite Broken Modal Person to connect" id="conn-btn">Connect</a>
+    <script>
+      document.getElementById('conn-btn').addEventListener('click', (e) => {
+        e.preventDefault();
+        const dlg = document.createElement('dialog');
+        dlg.setAttribute('open', '');
+        dlg.innerHTML = '<button type="button" id="add-note">Add a note</button>';
+        document.body.appendChild(dlg);
+      });
+    </script>
+  `);
+
+  const PREMIUM_UPSELL_AFTER_ADD_NOTE_HTML = buildProfilePage(`
+    <h1>Upsell Limit Person</h1>
+    <a href="#" aria-label="Invite Upsell Limit Person to connect" id="conn-btn">Connect</a>
+    <script>
+      document.getElementById('conn-btn').addEventListener('click', (e) => {
+        e.preventDefault();
+        const dlg = document.createElement('dialog');
+        dlg.setAttribute('open', '');
+        dlg.innerHTML = '<button type="button" id="add-note">Add a note</button>';
+        document.body.appendChild(dlg);
+        document.getElementById('add-note').addEventListener('click', () => {
+          dlg.innerHTML = \`
+            <h2>Send unlimited personalized invites with Premium</h2>
+            <p>You've used all your monthly custom invites. With Premium, personalize every connection request.</p>
+            <a href="#">Start Premium for ₹0</a>
+            <button type="button" aria-label="Dismiss">×</button>
+          \`;
+        });
+      });
+    </script>
+  `);
+
+  const rows = [
+    {
+      rowNumber: 11,
+      ID: '1237',
+      Person: 'Jordan Prior',
+      Company: 'Beta Labs',
+      'Previous list / outreach status': 'Matches prior 1,000 export',
+      'LinkedIn URL': 'http://www.linkedin.com/in/jordan-prior',
+      'Suggested LinkedIn opener': 'Hi Jordan, valid short note.',
+      'Outreach status (editable)': 'Not contacted / verify prior status',
+    },
+    {
+      rowNumber: 70,
+      ID: '1300',
+      Person: 'Sam Long Note',
+      Company: 'DeltaTech',
+      'Previous list / outreach status': 'Not in prior 1,000 export',
+      'LinkedIn URL': 'http://www.linkedin.com/in/sam-long',
+      'Suggested LinkedIn opener': `Hi Sam, ${'X'.repeat(200)}`,
+      'Outreach status (editable)': 'Not contacted / verify prior status',
+    },
+    {
+      rowNumber: 8,
+      ID: '1234',
+      Person: 'Broken Modal Person',
+      Company: 'TestCo',
+      'Previous list / outreach status': 'Not in prior 1,000 export',
+      'LinkedIn URL': 'http://www.linkedin.com/in/broken-modal',
+      'Suggested LinkedIn opener': 'Hi there, concise opener.',
+      'Outreach status (editable)': 'Not contacted / verify prior status',
+    },
+  ];
+
+  try {
+    const outcome = await runOutreachBatch(rows, {
+      dryRun: false,
+      writeBack: false,
+      headless: true,
+      actionTimeoutMs: 500,
+      maxPerRun: 5,
+      maxNoteLength: 200,
+      minDelayMs: 50,
+      maxDelayMs: 50,
+      profileDir,
+      runsDir,
+      onRowProcessed: async () => {
+        sheetWriteAttempted += 1;
+        return { updatedCells: 1 };
+      },
+      onContextCreated: async (context) => {
+        await context.route('https://www.linkedin.com/**', async (route) => {
+          const url = route.request().url();
+          visited.push(url);
+          if (url === 'https://www.linkedin.com/feed/') {
+            await route.fulfill({ status: 200, contentType: 'text/html', body: '<html><body>Feed</body></html>' });
+          } else if (url === 'https://www.linkedin.com/in/broken-modal/') {
+            await route.fulfill({ status: 200, contentType: 'text/html', body: NO_TEXTAREA_HTML });
+          } else {
+            await route.fulfill({ status: 404, contentType: 'text/html', body: 'Not found' });
+          }
+        });
+      },
+    });
+
+    const byRow = new Map(outcome.results.map((r) => [r.rowNumber, r]));
+    assert.equal(byRow.get(11).newStatus, 'Skipped - Prior Export');
+    assert.equal(byRow.get(11).skippedBeforeVisit, true);
+    assert.equal(byRow.get(70).newStatus, 'Needs Review');
+    assert.equal(byRow.get(70).skippedBeforeVisit, true);
+    assert.equal(byRow.get(8).newStatus, 'Failed');
+    assert.equal(byRow.get(8).requestStatus, 'Failed');
+
+    assert.equal(visited.includes('https://www.linkedin.com/in/jordan-prior/'), false);
+    assert.equal(visited.includes('https://www.linkedin.com/in/sam-long/'), false);
+    assert.equal(visited.includes('https://www.linkedin.com/in/broken-modal/'), true);
+    assert.equal(sheetWriteAttempted, 0);
+
+    // Also verify Premium upsell after clicking "Add a note" halts cleanly on first row without visiting the second row
+    const upsellVisited = [];
+    const upsellOutcome = await runOutreachBatch(
+      [
+        {
+          rowNumber: 8,
+          Person: 'Upsell First',
+          'LinkedIn URL': 'http://www.linkedin.com/in/upsell-first',
+          'Suggested LinkedIn opener': 'Hi there!',
+          'Outreach status (editable)': 'Not contacted / verify prior status',
+        },
+        {
+          rowNumber: 9,
+          Person: 'Upsell Second',
+          'LinkedIn URL': 'http://www.linkedin.com/in/upsell-second',
+          'Suggested LinkedIn opener': 'Hi there!',
+          'Outreach status (editable)': 'Not contacted / verify prior status',
+        },
+      ],
+      {
+        dryRun: true,
+        headless: true,
+        maxPerRun: 5,
+        maxNoteLength: 200,
+        minDelayMs: 50,
+        maxDelayMs: 50,
+        profileDir,
+        runsDir,
+        onContextCreated: async (context) => {
+          await context.route('https://www.linkedin.com/**', async (route) => {
+            const url = route.request().url();
+            upsellVisited.push(url);
+            if (url === 'https://www.linkedin.com/feed/') {
+              await route.fulfill({ status: 200, contentType: 'text/html', body: '<html><body>Feed</body></html>' });
+            } else {
+              await route.fulfill({ status: 200, contentType: 'text/html', body: PREMIUM_UPSELL_AFTER_ADD_NOTE_HTML });
+            }
+          });
+        },
+      },
+    );
+    assert.equal(
+      upsellOutcome.summary.haltedReason,
+      'LinkedIn monthly personalized invitation limit reached (0 remaining)',
+    );
+    assert.equal(upsellOutcome.summary.processed, 1);
+    assert.equal(upsellVisited.includes('https://www.linkedin.com/in/upsell-first/'), true);
+    assert.equal(upsellVisited.includes('https://www.linkedin.com/in/upsell-second/'), false);
+    const upsellRow8 = upsellOutcome.results.find((r) => r.rowNumber === 8);
+    assert.equal(upsellRow8.newStatus, 'Not Connected');
+    assert.ok(upsellRow8.screenshotPath);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+

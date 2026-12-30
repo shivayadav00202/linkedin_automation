@@ -5,6 +5,8 @@ dist/
 runs/
 data/*.local.json
 data/*.local.csv
+data/*.local.xlsx
+*.local.xlsx
 .env
 .env.*
 !.env.example

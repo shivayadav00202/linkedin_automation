@@ -9,7 +9,7 @@ export function HeaderBar({ authReady, authOpening, onOpenAuth }) {
     <header className="page-header">
       <div className="page-title">
         <h1>LinkedIn Connection Manager</h1>
-        <p>Load a Google Sheet, check each profile, and send personalized invites.</p>
+        <p>Load a local workbook or Google Sheet, review prospects, and run safe previews.</p>
       </div>
       <div className="session-box">
         <span className={authReady ? 'status-dot ready' : 'status-dot'} />

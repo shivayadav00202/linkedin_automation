@@ -4,6 +4,7 @@ import {
   extractSpreadsheetId,
   extractSheetGid,
   parseGsheetsReadAllOutput,
+  loadGoogleSheet,
   columnIndexToLetter,
   planRowCellUpdates,
   syncResultsToGoogleSheet,
@@ -172,5 +173,128 @@ test('syncResultsToGoogleSheet calls cliRunner with escaped values for processed
     ['mutate', 'write', 'SHEET_123', "'linkedin_connection_tracker_clean'!E4", 'Sent'],
   ]);
   assert.equal(escapeCellValue('OK, line1\nline2|x'), 'OK\\, line1 line2 x');
+});
+
+test('supports manager Row-7 / Col-B prospect list headers, prepared status values, and writeBack=false guard', async () => {
+  const managerMatrix = `--- Prospects ---
+[
+  ["", "Senior HR prospects banner"],
+  [],
+  [],
+  [],
+  [],
+  [],
+  ["", "ID", "Priority", "Person", "Title", "Company", "Loc", "Emp", "Sec", "Role", "Previous list / outreach status", "Apollo", "LinkedIn URL", "Angle", "Suggested LinkedIn opener", "Q", "Ind", "Kw", "Outreach status (editable)"],
+  ["", "1234", "Review", "Alex", "CHRO", "Acme Corp", "", "", "", "", "Not in prior 1,000 export", "", "http://www.linkedin.com/in/alex-example", "", "Hi Alex", "", "", "", "Not contacted / verify prior status"]
+]`;
+
+  const parsed = parseGsheetsReadAllOutput(managerMatrix);
+  assert.equal(parsed.headerRowNumber, 7);
+  assert.equal(parsed.headers[18], 'Outreach status (editable)');
+  assert.equal(parsed.rows.length, 1);
+  assert.equal(parsed.rows[0].rowNumber, 8);
+  assert.equal(parsed.rows[0].Person, 'Alex');
+
+  assert.deepEqual(
+    planRowCellUpdates({
+      sheetTitle: parsed.sheetTitle,
+      headers: parsed.headers,
+      item: { rowNumber: 8, newStatus: 'Pending', requestStatus: 'Sent' },
+    }),
+    [{ rowNumber: 8, range: "'Prospects'!S8", value: 'Pending' }],
+  );
+
+  assert.deepEqual(
+    planRowCellUpdates({
+      sheetTitle: parsed.sheetTitle,
+      headers: parsed.headers,
+      item: { rowNumber: 8, newStatus: 'Accepted', requestStatus: 'Already Connected' },
+    }),
+    [{ rowNumber: 8, range: "'Prospects'!S8", value: 'Accepted' }],
+  );
+
+  assert.deepEqual(
+    planRowCellUpdates({
+      sheetTitle: parsed.sheetTitle,
+      headers: parsed.headers,
+      item: { rowNumber: 8, newStatus: 'Failed', requestStatus: 'Failed' },
+    }),
+    [{ rowNumber: 8, range: "'Prospects'!S8", value: 'Failed' }],
+  );
+
+  assert.deepEqual(
+    planRowCellUpdates({
+      sheetTitle: parsed.sheetTitle,
+      headers: parsed.headers,
+      item: {
+        rowNumber: 11,
+        newStatus: 'Skipped - Prior Export',
+        requestStatus: 'Skipped - Prior Export',
+        priorExportMatch: true,
+        skippedBeforeVisit: true,
+      },
+      allowPriorExportWrite: true,
+    }),
+    [{ rowNumber: 11, range: "'Prospects'!S11", value: 'Skipped - Prior Export' }],
+  );
+
+  let writeCalls = 0;
+  const guarded = await syncResultsToGoogleSheet({
+    spreadsheetId: 'SHEET_123',
+    sheetTitle: parsed.sheetTitle,
+    headers: parsed.headers,
+    writeBack: false,
+    results: [{ rowNumber: 8, newStatus: 'Pending', requestStatus: 'Sent' }],
+    cliRunner: async () => {
+      writeCalls += 1;
+      return 'should not execute';
+    },
+  });
+  assert.equal(writeCalls, 0);
+  assert.equal(guarded.skippedWriteBack, true);
+  assert.equal(escapeCellValue('=SUM(A1:A2)'), "'=SUM(A1:A2)");
+});
+
+test('multi-tab gsheets output parses cleanly and respects gid or prefers Prospects tab', async () => {
+  const multiTabStdout = `--- Company review ---
+[
+  ["", "Company", "Prospects"],
+  ["", "Acme Corp", "2"]
+]
+--- Prospects ---
+[
+  ["", "Senior banner"],
+  [],
+  [],
+  [],
+  [],
+  [],
+  ["", "ID", "Person", "LinkedIn URL", "Outreach status (editable)", "Suggested LinkedIn opener"],
+  ["", "1234", "Alex", "http://www.linkedin.com/in/alex-example", "Not contacted / verify prior status", "Hi Alex"]
+]`;
+
+  const parsedDefault = parseGsheetsReadAllOutput(multiTabStdout);
+  assert.equal(parsedDefault.sheetTitle, 'Prospects');
+  assert.deepEqual(parsedDefault.availableSheets, ['Company review', 'Prospects']);
+  assert.equal(parsedDefault.rows.length, 1);
+  assert.equal(parsedDefault.rows[0].rowNumber, 8);
+
+  const loadedByGid = await loadGoogleSheet(
+    'https://docs.google.com/spreadsheets/d/1AbCDeFgHiJkLmNoPqRsTuVwXyZ0123456789Example/edit#gid=111',
+    {
+      cliRunner: async (args) => {
+        if (args[1] === 'read-all') return multiTabStdout;
+        if (args[1] === 'list-sheets') {
+          return JSON.stringify([
+            { id: 111, title: 'Company review' },
+            { id: 222, title: 'Prospects' },
+          ]);
+        }
+        throw new Error(`Unexpected args: ${args.join(' ')}`);
+      },
+    },
+  );
+  assert.equal(loadedByGid.sheetTitle, 'Company review');
+  assert.equal(loadedByGid.rows[0].Company, 'Acme Corp');
 });
 

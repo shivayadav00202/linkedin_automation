@@ -1,24 +1,35 @@
+import { useRef } from 'react';
+
 export function SheetLoaderCard({
   sheetUrl,
   onSheetUrlChange,
   onLoadSheet,
+  onUploadFile,
   loading,
   sheet,
   banner,
 }) {
+  const fileInputRef = useRef(null);
   const preview = sheet?.preview;
-  const skippedCount = preview ? preview.total - preview.eligible - preview.invalid : 0;
 
   const handleSubmit = (e) => {
     e.preventDefault();
     onLoadSheet();
   };
 
+  const handleFileChange = (e) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (file && onUploadFile) {
+      onUploadFile(file);
+    }
+  };
+
   return (
     <section className="card">
       <div className="card-header">
-        <h2>1. Google Sheet</h2>
-        <p>Paste the link to your spreadsheet containing profile links and personalized notes.</p>
+        <h2>1. Prospect List Source</h2>
+        <p>Upload a local .xlsx / .csv file (read-only) or paste a Google Sheet link.</p>
       </div>
 
       <form className="row-flex" onSubmit={handleSubmit}>
@@ -32,6 +43,21 @@ export function SheetLoaderCard({
         <button className="btn-primary" type="submit" disabled={loading}>
           {loading ? 'Loading...' : 'Load Sheet'}
         </button>
+        <input
+          ref={fileInputRef}
+          type="file"
+          accept=".xlsx,.csv"
+          style={{ display: 'none' }}
+          onChange={handleFileChange}
+        />
+        <button
+          className="btn-secondary"
+          type="button"
+          onClick={() => fileInputRef.current?.click()}
+          disabled={loading}
+        >
+          Upload .xlsx / .csv
+        </button>
       </form>
 
       {preview && (
@@ -40,18 +66,33 @@ export function SheetLoaderCard({
             Tab: <strong>{sheet.sheetTitle || 'First Sheet'}</strong>
           </span>
           <span>
-            Total rows: <strong>{preview.total}</strong>
+            Total: <strong>{preview.total}</strong>
           </span>
           <span>
-            Ready to send: <strong>{preview.eligible}</strong>
+            Eligible: <strong>{preview.eligible}</strong>
           </span>
-          <span>
-            Already handled / skipped: <strong>{skippedCount}</strong>
-          </span>
+          {preview.skippedPriorExport > 0 && (
+            <span>
+              Prior export skipped: <strong>{preview.skippedPriorExport}</strong>
+            </span>
+          )}
+          {preview.needsReview > 0 && (
+            <span style={{ color: 'var(--warn-text)' }}>
+              Flagged review (&gt;200 chars): <strong>{preview.needsReview}</strong>
+            </span>
+          )}
+          {preview.duplicates > 0 && (
+            <span>
+              Duplicates: <strong>{preview.duplicates}</strong>
+            </span>
+          )}
           {preview.invalid > 0 && (
             <span style={{ color: 'var(--err-text)' }}>
               Needs fix: <strong>{preview.invalid}</strong>
             </span>
+          )}
+          {sheet.readOnly && (
+            <span className="badge">Read-only preview (file untouched)</span>
           )}
         </div>
       )}

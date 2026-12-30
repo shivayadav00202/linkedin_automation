@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { parseCsv } from './sheets-io.js';
+import { extractTableRows, parseCsvTable } from './sheets-io.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -29,43 +29,74 @@ export function extractSpreadsheetId(input) {
 }
 
 /**
- * Parse `gsheets readonly read-all <ID> --json` stdout into sheet title, headers, and row objects.
- * @param {string} stdout
+ * Split `gsheets readonly read-all --json` stdout into `{ sheetTitle, matrix }` tab sections.
+ * Supports both single-tab output and multi-tab output cleanly.
  */
-export function parseGsheetsReadAllOutput(stdout) {
+export function parseGsheetsSections(stdout) {
   const trimmed = String(stdout ?? '').trim();
   if (!trimmed) {
     throw new Error('Google Sheet returned empty output.');
   }
 
-  let sheetTitle = 'Sheet1';
-  let jsonText = trimmed;
-  const titleMatch = trimmed.match(/^---\s*(.+?)\s*---\s*\r?\n([\s\S]+)$/);
-  if (titleMatch) {
-    sheetTitle = titleMatch[1].trim();
-    jsonText = titleMatch[2].trim();
+  const headerRegex = /^---\s*(.+?)\s*---\s*$/gm;
+  const markers = [...trimmed.matchAll(headerRegex)];
+  if (markers.length === 0) {
+    return [{ sheetTitle: 'Sheet1', matrix: JSON.parse(trimmed) }];
   }
 
-  const matrix = JSON.parse(jsonText);
+  const sections = [];
+  for (let i = 0; i < markers.length; i += 1) {
+    const sheetTitle = markers[i][1].trim();
+    const bodyStart = markers[i].index + markers[i][0].length;
+    const bodyEnd = i + 1 < markers.length ? markers[i + 1].index : trimmed.length;
+    const jsonText = trimmed.slice(bodyStart, bodyEnd).trim();
+    if (!jsonText) continue;
+    sections.push({
+      sheetTitle,
+      matrix: JSON.parse(jsonText),
+    });
+  }
+
+  if (sections.length === 0) {
+    throw new Error('Google Sheet returned empty sheet section data.');
+  }
+  return sections;
+}
+
+/**
+ * Parse `gsheets readonly read-all <ID> --json` stdout into sheet title, headers, and row objects.
+ * Supports multi-tab workbooks cleanly by preferring `preferredTitle`, else `Prospects`, else first sheet.
+ * @param {string} stdout
+ * @param {{ preferredTitle?: string | null }} [options]
+ */
+export function parseGsheetsReadAllOutput(stdout, options = {}) {
+  const sections = parseGsheetsSections(stdout);
+
+  let selected = null;
+  if (options.preferredTitle) {
+    const wanted = String(options.preferredTitle).trim().toLowerCase();
+    selected = sections.find((s) => s.sheetTitle.trim().toLowerCase() === wanted);
+  }
+  if (!selected && sections.length > 1) {
+    selected = sections.find((s) => s.sheetTitle.trim().toLowerCase() === 'prospects');
+  }
+  if (!selected) {
+    selected = sections[0];
+  }
+
+  const { sheetTitle, matrix } = selected;
   if (!Array.isArray(matrix) || matrix.length === 0) {
-    return { sheetTitle, headers: [], rows: [] };
+    return { sheetTitle, headerRowNumber: 1, headers: [], rows: [] };
   }
 
-  const headers = matrix[0].map((cell) => String(cell ?? '').trim());
-  const rows = matrix
-    .slice(1)
-    .map((cells, idx) => {
-      const hasAnyValue = Array.isArray(cells) && cells.some((v) => String(v ?? '').trim() !== '');
-      if (!hasAnyValue) return null;
-      const obj = { rowNumber: idx + 2 };
-      headers.forEach((header, colIdx) => {
-        obj[header] = cells[colIdx] ?? '';
-      });
-      return obj;
-    })
-    .filter(Boolean);
-
-  return { sheetTitle, headers, rows };
+  const extracted = extractTableRows(matrix);
+  return {
+    sheetTitle,
+    availableSheets: sections.map((s) => s.sheetTitle),
+    headerRowNumber: extracted.headerRowNumber,
+    headers: extracted.headers,
+    rows: extracted.rows,
+  };
 }
 
 /**
@@ -91,7 +122,12 @@ export function buildColumnMap(headers = []) {
     headers.findIndex((h) => names.includes(String(h ?? '').trim().toLowerCase()));
 
   return {
-    statusColIdx: findIdx('connection status', 'status'),
+    statusColIdx: findIdx(
+      'connection status',
+      'outreach status (editable)',
+      'outreach status',
+      'status',
+    ),
     reqStatusColIdx: findIdx('connection request status', 'request status'),
     notesColIdx: findIdx('notes', 'note', 'error reason', 'notes / error reason'),
     updatedColIdx: findIdx('last updated', 'updated at'),
@@ -133,13 +169,29 @@ export function extractSheetGid(input) {
  * Load a Google Sheet via the `gsheets` CLI, falling back to public CSV export if link-shared.
  * @param {string} urlOrId
  */
-export async function loadGoogleSheet(urlOrId) {
+export async function loadGoogleSheet(urlOrId, { cliRunner = runGsheetsCli } = {}) {
   const spreadsheetId = extractSpreadsheetId(urlOrId);
   const gid = extractSheetGid(urlOrId);
 
   try {
-    const rawRead = await runGsheetsCli(['readonly', 'read-all', spreadsheetId, '--json']);
-    const parsed = parseGsheetsReadAllOutput(rawRead);
+    const rawRead = await cliRunner(['readonly', 'read-all', spreadsheetId, '--json']);
+    const sections = parseGsheetsSections(rawRead);
+    let preferredTitle = null;
+
+    if (gid && sections.length > 1) {
+      try {
+        const sheetsRaw = await cliRunner(['readonly', 'list-sheets', spreadsheetId, '--json']);
+        const sheetList = JSON.parse(sheetsRaw);
+        const match = Array.isArray(sheetList)
+          ? sheetList.find((s) => String(s.id) === String(gid))
+          : null;
+        if (match?.title) preferredTitle = match.title;
+      } catch {
+        // Fall back cleanly if list-sheets lookup fails
+      }
+    }
+
+    const parsed = parseGsheetsReadAllOutput(rawRead, { preferredTitle });
     return {
       source: 'gsheets-cli',
       spreadsheetId,
@@ -157,14 +209,14 @@ export async function loadGoogleSheet(urlOrId) {
         throw new Error('Sheet is not publicly readable as CSV');
       }
       const csvText = await res.text();
-      const rows = parseCsv(csvText);
-      const headers = rows.length > 0 ? Object.keys(rows[0]).filter((k) => k !== 'rowNumber') : [];
+      const parsedTable = parseCsvTable(csvText);
       return {
         source: 'public-csv-export',
         spreadsheetId,
         sheetTitle: null,
-        headers,
-        rows,
+        headerRowNumber: parsedTable.headerRowNumber,
+        headers: parsedTable.headers,
+        rows: parsedTable.rows,
       };
     } catch {
       const msg = cliErr.stderr || cliErr.message || String(cliErr);
@@ -176,28 +228,56 @@ export async function loadGoogleSheet(urlOrId) {
 }
 
 export function escapeCellValue(value) {
-  return String(value ?? '')
+  const cleaned = String(value ?? '')
     .replace(/,/g, '\\,')
     .replace(/\|/g, ' ')
     .replace(/[\r\n]+/g, ' ')
     .trim();
+  return /^[=+]/.test(cleaned) ? `'${cleaned}` : cleaned;
+}
+
+/**
+ * Resolve the target status value to write into `Connection Status` / `Outreach status (editable)`.
+ * Handles Pending, Accepted, Skipped - Prior Export, Failed, and Skipped cleanly.
+ */
+export function resolveTargetStatusForSheet(item, { hasReqStatusCol }) {
+  if (!item) return null;
+  if (item.newStatus === 'Failed' || (!hasReqStatusCol && item.requestStatus === 'Failed')) {
+    return 'Failed';
+  }
+  if (item.newStatus === 'Skipped - Prior Export' || item.requestStatus === 'Skipped - Prior Export') {
+    return 'Skipped - Prior Export';
+  }
+  if (!hasReqStatusCol && item.requestStatus === 'Error') {
+    return 'Failed';
+  }
+  if (!hasReqStatusCol && item.requestStatus === 'Skipped' && item.newStatus === 'Not Connected') {
+    return 'Skipped';
+  }
+  return item.newStatus;
 }
 
 /**
  * Determine the exact cell writes required for a processed row result.
- * Skips deferred rows and avoids writing unchanged pre-existing rows.
+ * Skips deferred rows and avoids writing unchanged pre-existing rows unless explicitly requested.
  */
-export function planRowCellUpdates({ sheetTitle, headers, item, allowDryRunWrite = false }) {
+export function planRowCellUpdates({
+  sheetTitle,
+  headers,
+  item,
+  allowDryRunWrite = false,
+  allowPriorExportWrite = false,
+}) {
   if (!item || !Number.isInteger(item.rowNumber)) return [];
   if (item.deferred || String(item.note || '').startsWith('Deferred:')) return [];
-  if (item.skippedBeforeVisit) return [];
+  if (item.skippedBeforeVisit && !(allowPriorExportWrite && item.priorExportMatch)) return [];
   if (item.sheetSynced === true) return [];
   if (!allowDryRunWrite && item.requestStatus === 'Dry Run - Ready') return [];
 
   const { statusColIdx, reqStatusColIdx, notesColIdx, updatedColIdx } = buildColumnMap(headers);
   if (statusColIdx === -1 && reqStatusColIdx === -1) {
     throw new Error(
-      'Could not find "Connection Status" or "Connection Request Status" column in sheet headers.',
+      'Could not find "Connection Status", "Outreach status (editable)", or "Connection Request Status" column in sheet headers.',
     );
   }
 
@@ -214,12 +294,11 @@ export function planRowCellUpdates({ sheetTitle, headers, item, allowDryRunWrite
     });
   };
 
-  const effectiveStatus =
-    reqStatusColIdx === -1 && item.requestStatus === 'Skipped' && item.newStatus === 'Not Connected'
-      ? 'Skipped'
-      : item.newStatus;
+  const effectiveStatus = resolveTargetStatusForSheet(item, {
+    hasReqStatusCol: reqStatusColIdx !== -1,
+  });
 
-  if (effectiveStatus && effectiveStatus !== 'Error') {
+  if (effectiveStatus && effectiveStatus !== 'Error' && effectiveStatus !== 'Needs Review') {
     pushCell(statusColIdx, effectiveStatus);
   }
   if (item.requestStatus && item.requestStatus !== 'Dry Run - Ready') {
@@ -232,15 +311,21 @@ export function planRowCellUpdates({ sheetTitle, headers, item, allowDryRunWrite
 
 /**
  * Write updated status cells for a single processed row back to Google Sheets.
+ * Respects `writeBack === false` so local/testing workflows never mutate sheets unintentionally.
  */
 export async function syncSingleRowToGoogleSheet({
   spreadsheetId,
   sheetTitle,
   headers,
   item,
+  writeBack = true,
+  allowPriorExportWrite = false,
   cliRunner = runGsheetsCli,
 }) {
-  const writes = planRowCellUpdates({ sheetTitle, headers, item });
+  if (writeBack === false || !spreadsheetId) {
+    return { updatedCells: 0, updates: [], skippedWriteBack: true };
+  }
+  const writes = planRowCellUpdates({ sheetTitle, headers, item, allowPriorExportWrite });
   for (const cell of writes) {
     await cliRunner(['mutate', 'write', spreadsheetId, cell.range, escapeCellValue(cell.value)]);
   }
@@ -248,7 +333,7 @@ export async function syncSingleRowToGoogleSheet({
 }
 
 /**
- * Write updated Connection Status and Connection Request Status cells back to Google Sheets.
+ * Write updated status cells back to Google Sheets.
  * Only touches changed/processed rows and avoids overwriting message columns.
  */
 export async function syncResultsToGoogleSheet({
@@ -256,8 +341,13 @@ export async function syncResultsToGoogleSheet({
   sheetTitle,
   headers,
   results,
+  writeBack = true,
+  allowPriorExportWrite = false,
   cliRunner = runGsheetsCli,
 }) {
+  if (writeBack === false || !spreadsheetId) {
+    return { updatedCells: 0, updates: [], skippedWriteBack: true };
+  }
   const updates = [];
   for (const item of results) {
     const res = await syncSingleRowToGoogleSheet({
@@ -265,6 +355,8 @@ export async function syncResultsToGoogleSheet({
       sheetTitle,
       headers,
       item,
+      writeBack,
+      allowPriorExportWrite,
       cliRunner,
     });
     updates.push(...res.updates);

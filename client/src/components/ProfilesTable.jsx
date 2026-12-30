@@ -1,8 +1,12 @@
+import { useEffect, useMemo, useState } from 'react';
+
+const PAGE_SIZE = 100;
+
 function getBadgeClass(statusText) {
   const lower = String(statusText || '').toLowerCase();
   if (lower.includes('ready') || lower === 'sent' || lower.includes('accepted')) return 'ok';
-  if (lower.includes('skip') || lower.includes('pending')) return 'warn';
-  if (lower.includes('error') || lower.includes('halt')) return 'err';
+  if (lower.includes('skip') || lower.includes('pending') || lower.includes('review')) return 'warn';
+  if (lower.includes('error') || lower.includes('fail') || lower.includes('halt')) return 'err';
   return 'info';
 }
 
@@ -20,12 +24,95 @@ export function ProfilesTable({
   outcomesByRow,
   onOpenShot,
 }) {
+  const [filter, setFilter] = useState('all');
+  const [page, setPage] = useState(1);
+
+  const counts = useMemo(() => {
+    const c = { all: rows.length, eligible: 0, review: 0, prior: 0, other: 0 };
+    for (const r of rows) {
+      if (r.eligible) c.eligible += 1;
+      else if (r.priorExportMatch) c.prior += 1;
+      else if (r.needsReview) c.review += 1;
+      else c.other += 1;
+    }
+    return c;
+  }, [rows]);
+
+  const filteredRows = useMemo(() => {
+    if (filter === 'eligible') return rows.filter((r) => r.eligible);
+    if (filter === 'review') return rows.filter((r) => r.needsReview);
+    if (filter === 'prior') return rows.filter((r) => r.priorExportMatch);
+    if (filter === 'other') {
+      return rows.filter((r) => !r.eligible && !r.needsReview && !r.priorExportMatch);
+    }
+    return rows;
+  }, [rows, filter]);
+
+  const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+  const visibleRows = filteredRows.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE);
+
+  useEffect(() => {
+    setPage(1);
+  }, [filter, rows.length]);
+
   return (
     <section className="card">
       <div className="card-header">
         <h2>3. People in Sheet</h2>
-        <p>Profiles already marked Sent, Pending, Accepted, or Skipped are skipped automatically.</p>
+        <p>
+          Matches prior exports are skipped automatically. Notes over {maxNoteLength} chars are
+          flagged for review without trimming.
+        </p>
       </div>
+
+      {rows.length > 0 && (
+        <div className="filter-bar">
+          <div className="row-flex">
+            {[
+              ['all', `All (${counts.all})`],
+              ['eligible', `Eligible (${counts.eligible})`],
+              ...(counts.review > 0 ? [['review', `Needs Review (${counts.review})`]] : []),
+              ...(counts.prior > 0 ? [['prior', `Prior Export (${counts.prior})`]] : []),
+              ...(counts.other > 0 ? [['other', `Skipped / Other (${counts.other})`]] : []),
+            ].map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                className={filter === key ? 'filter-pill active' : 'filter-pill'}
+                onClick={() => setFilter(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {totalPages > 1 && (
+            <div className="row-flex pagination-controls">
+              <span className="sub-meta" style={{ marginTop: 0 }}>
+                Showing {(safePage - 1) * PAGE_SIZE + 1}–
+                {Math.min(safePage * PAGE_SIZE, filteredRows.length)} of {filteredRows.length}
+              </span>
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                disabled={safePage <= 1}
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+              >
+                Prev
+              </button>
+              <button
+                type="button"
+                className="btn-secondary btn-sm"
+                disabled={safePage >= totalPages}
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              >
+                Next
+              </button>
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="table-wrap">
         <table>
@@ -39,14 +126,14 @@ export function ProfilesTable({
             </tr>
           </thead>
           <tbody>
-            {!rows?.length ? (
+            {!visibleRows.length ? (
               <tr>
                 <td colSpan={5} className="empty-cell">
-                  Paste a Google Sheet link above and click <strong>Load Sheet</strong> to view rows.
+                  Upload a local <strong>.xlsx / .csv</strong> file or load a Google Sheet above to view prospects.
                 </td>
               </tr>
             ) : (
-              rows.map((row) => {
+              visibleRows.map((row) => {
                 const outcome = outcomesByRow[row.rowNumber];
                 const isActive = activeRowNumber === row.rowNumber;
                 const noteLen = (row.personalizedMessage || '').length;
@@ -56,20 +143,35 @@ export function ProfilesTable({
 
                 return (
                   <tr key={row.rowNumber}>
-                    <td style={{ color: 'var(--subtle)' }}>#{row.rowNumber}</td>
-                    <td>
-                      <div className="person-name">{row.name || 'Unnamed'}</div>
-                      <a
-                        className="person-url"
-                        href={row.profileUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                      >
-                        {row.profileUrl}
-                      </a>
+                    <td style={{ color: 'var(--subtle)' }}>
+                      #{row.rowNumber}
+                      {row.id && <div className="sub-meta">ID {row.id}</div>}
                     </td>
                     <td>
-                      <div>{row.previousStatus || 'Not checked'}</div>
+                      <div className="person-name">{row.name || 'Unnamed'}</div>
+                      {(row.title || row.company) && (
+                        <div className="sub-meta">
+                          {[row.title, row.company].filter(Boolean).join(' · ')}
+                        </div>
+                      )}
+                      {/^https?:\/\//i.test(row.profileUrl || '') ? (
+                        <a
+                          className="person-url"
+                          href={row.profileUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                        >
+                          {row.profileUrl}
+                        </a>
+                      ) : (
+                        <span className="person-url">{row.profileUrl || '—'}</span>
+                      )}
+                    </td>
+                    <td>
+                      <div>{row.rawStatus || row.previousStatus || 'Not checked'}</div>
+                      {row.previousListStatus && (
+                        <div className="sub-meta">{row.previousListStatus}</div>
+                      )}
                       {row.previousRequestStatus && (
                         <div className="sub-meta">{row.previousRequestStatus}</div>
                       )}
@@ -78,7 +180,7 @@ export function ProfilesTable({
                       <div className="msg-text">{row.personalizedMessage}</div>
                       <div
                         className="sub-meta"
-                        style={{ color: overLimit ? 'var(--err-text)' : 'var(--subtle)' }}
+                        style={{ color: overLimit ? 'var(--warn-text)' : 'var(--subtle)' }}
                       >
                         {noteLen} / {maxNoteLength} chars
                       </div>
@@ -125,6 +227,16 @@ export function ProfilesTable({
                         </div>
                       ) : row.eligible ? (
                         <span className="badge">Ready</span>
+                      ) : row.priorExportMatch ? (
+                        <div>
+                          <span className="badge warn">Skipped - Prior Export</span>
+                          {row.skipReason && <div className="sub-meta">{row.skipReason}</div>}
+                        </div>
+                      ) : row.needsReview ? (
+                        <div>
+                          <span className="badge warn">Needs Review</span>
+                          {row.skipReason && <div className="sub-meta">{row.skipReason}</div>}
+                        </div>
                       ) : (
                         <div>
                           <span className="badge warn">Will skip</span>

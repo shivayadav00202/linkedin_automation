@@ -1,6 +1,29 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
+const RECOGNIZED_HEADER_NAMES = new Set([
+  'id',
+  'person',
+  'name',
+  'company',
+  'priority',
+  'current title (apollo)',
+  'previous list / outreach status',
+  'linkedin url',
+  'linkedin profile url',
+  'profileurl',
+  'url',
+  'suggested linkedin opener',
+  'personalized message',
+  'message',
+  'outreach status (editable)',
+  'outreach status',
+  'connection status',
+  'connection request status',
+  'request status',
+  'status',
+]);
+
 /**
  * Parse a single CSV line respecting quoted fields and escaped double quotes (`""`).
  * @param {string} line
@@ -37,65 +60,207 @@ export function parseCsvLine(line) {
 }
 
 /**
- * Parse CSV text (including quoted multi-line messages) into row objects.
- * @param {string} csvText
- * @returns {Array<Record<string, string | number>>}
+ * Detect the real header row in a 2D sheet matrix or numbered row list (handling title banners
+ * and blank leading columns) and return aligned `{ headerRowNumber, headers, rows }`.
+ * Preserves 0-based column slots in `headers` so A1 write-back letters stay accurate.
+ *
+ * @param {Array<Array<unknown> | { rowNumber: number, cells: Array<unknown> }>} rowsOrMatrix
  */
-export function parseCsv(csvText) {
+export function extractTableRows(rowsOrMatrix) {
+  if (!Array.isArray(rowsOrMatrix) || rowsOrMatrix.length === 0) {
+    return { headerRowNumber: 1, headers: [], rows: [] };
+  }
+
+  const normalizedEntries = rowsOrMatrix.map((entry, idx) =>
+    Array.isArray(entry)
+      ? { rowNumber: idx + 1, cells: entry }
+      : { rowNumber: entry.rowNumber, cells: Array.isArray(entry.cells) ? entry.cells : [] },
+  );
+
+  const scanLimit = Math.min(normalizedEntries.length, 30);
+  let headerEntryIdx = -1;
+
+  for (let i = 0; i < scanLimit; i += 1) {
+    const cells = normalizedEntries[i].cells;
+    let matchCount = 0;
+    let hasUrlHeader = false;
+    for (const rawCell of cells) {
+      const lower = String(rawCell ?? '').trim().toLowerCase();
+      if (!lower) continue;
+      if (RECOGNIZED_HEADER_NAMES.has(lower)) {
+        matchCount += 1;
+      }
+      if (lower === 'linkedin url' || lower === 'linkedin profile url' || lower === 'profileurl') {
+        hasUrlHeader = true;
+      }
+    }
+    if (matchCount >= 2 || hasUrlHeader) {
+      headerEntryIdx = i;
+      break;
+    }
+  }
+
+  if (headerEntryIdx === -1) {
+    headerEntryIdx = normalizedEntries.findIndex((entry) =>
+      entry.cells.some((v) => String(v ?? '').trim() !== ''),
+    );
+  }
+
+  if (headerEntryIdx === -1) {
+    return { headerRowNumber: 1, headers: [], rows: [] };
+  }
+
+  const headerEntry = normalizedEntries[headerEntryIdx];
+  const headers = headerEntry.cells.map((cell) => String(cell ?? '').trim());
+
+  const rows = normalizedEntries
+    .slice(headerEntryIdx + 1)
+    .map((entry) => {
+      const hasAnyValue = entry.cells.some((v) => String(v ?? '').trim() !== '');
+      if (!hasAnyValue) return null;
+
+      const record = { rowNumber: entry.rowNumber };
+      headers.forEach((header, colIdx) => {
+        if (!header) return;
+        record[header] = entry.cells[colIdx] ?? '';
+      });
+      return record;
+    })
+    .filter(Boolean);
+
+  return {
+    headerRowNumber: headerEntry.rowNumber,
+    headers,
+    rows,
+  };
+}
+
+/**
+ * Parse CSV text into `{ headerRowNumber, headers, rows }`.
+ * @param {string} csvText
+ */
+export function parseCsvTable(csvText) {
+  const cleanText = String(csvText ?? '').replace(/^\uFEFF/, '');
   const rows = [];
   let currentLine = '';
   let inQuotes = false;
+  let lineNumber = 0;
 
-  for (let i = 0; i < csvText.length; i += 1) {
-    const ch = csvText[i];
+  for (let i = 0; i < cleanText.length; i += 1) {
+    const ch = cleanText[i];
     if (ch === '"') {
       inQuotes = !inQuotes;
       currentLine += ch;
     } else if ((ch === '\n' || ch === '\r') && !inQuotes) {
-      if (ch === '\r' && csvText[i + 1] === '\n') i += 1;
-      if (currentLine.trim()) rows.push(parseCsvLine(currentLine));
+      if (ch === '\r' && cleanText[i + 1] === '\n') i += 1;
+      lineNumber += 1;
+      if (currentLine.trim()) {
+        rows.push({ rowNumber: lineNumber, cells: parseCsvLine(currentLine) });
+      }
       currentLine = '';
     } else {
       currentLine += ch;
     }
   }
 
-  if (currentLine.trim()) rows.push(parseCsvLine(currentLine));
-  if (rows.length < 2) return [];
+  if (currentLine.trim()) {
+    lineNumber += 1;
+    rows.push({ rowNumber: lineNumber, cells: parseCsvLine(currentLine) });
+  }
+  if (rows.length < 2) {
+    return { headerRowNumber: 1, headers: [], rows: [] };
+  }
 
-  const headers = rows[0].map((h) => h.trim());
-  return rows.slice(1).map((values, idx) => {
-    const record = { rowNumber: idx + 2 };
-    headers.forEach((header, colIdx) => {
-      record[header] = values[colIdx] ?? '';
-    });
-    return record;
-  });
+  return extractTableRows(rows);
 }
 
 /**
- * Load rows from a JSON array (or `{ rows: [...] }`) or CSV file.
- * @param {string} filePath
- * @returns {Promise<Array<Record<string, unknown>>>}
+ * Parse CSV text (including quoted multi-line messages) into row objects.
+ * @param {string} csvText
+ * @returns {Array<Record<string, string | number>>}
  */
-export async function loadInputRows(filePath) {
+export function parseCsv(csvText) {
+  return parseCsvTable(csvText).rows;
+}
+
+/**
+ * Load rows and sheet metadata from a JSON, CSV, or local `.xlsx` file.
+ * Reads strictly read-only without modifying the source file.
+ * @param {string} filePath
+ * @param {{ sheetName?: string }} [options]
+ */
+export async function loadInputSource(filePath, options = {}) {
   const resolved = path.resolve(filePath);
-  const raw = await fs.readFile(resolved, 'utf8');
   const ext = path.extname(resolved).toLowerCase();
 
+  if (ext === '.xlsx') {
+    const { loadXlsxFile } = await import('./xlsx-reader.js');
+    const parsed = await loadXlsxFile(resolved, options);
+    return {
+      source: 'local-xlsx',
+      filePath: resolved,
+      spreadsheetId: null,
+      sheetTitle: parsed.sheetTitle,
+      availableSheets: parsed.availableSheets,
+      headerRowNumber: parsed.headerRowNumber,
+      headers: parsed.headers,
+      rows: parsed.rows,
+    };
+  }
+
+  const raw = (await fs.readFile(resolved, 'utf8')).replace(/^\uFEFF/, '');
   if (ext === '.csv') {
-    return parseCsv(raw);
+    const parsed = parseCsvTable(raw);
+    return {
+      source: 'local-csv',
+      filePath: resolved,
+      spreadsheetId: null,
+      sheetTitle: path.basename(resolved),
+      availableSheets: [],
+      headerRowNumber: parsed.headerRowNumber,
+      headers: parsed.headers,
+      rows: parsed.rows,
+    };
   }
 
   const parsed = JSON.parse(raw);
-  if (Array.isArray(parsed)) return parsed;
-  if (parsed && Array.isArray(parsed.rows)) return parsed.rows;
-  throw new Error(`Expected an array or { rows: [...] } in ${resolved}`);
+  const rows = Array.isArray(parsed)
+    ? parsed
+    : parsed && Array.isArray(parsed.rows)
+      ? parsed.rows
+      : null;
+
+  if (!rows) {
+    throw new Error(`Expected an array or { rows: [...] } in ${resolved}`);
+  }
+
+  const headers = rows.length > 0 ? Object.keys(rows[0]).filter((k) => k !== 'rowNumber') : [];
+  return {
+    source: 'local-json',
+    filePath: resolved,
+    spreadsheetId: null,
+    sheetTitle: path.basename(resolved),
+    availableSheets: [],
+    headerRowNumber: 1,
+    headers,
+    rows,
+  };
 }
 
 /**
- * Persist structured run results for Google Sheets write-back.
- * Writes both a timestamped JSONL audit trail and `runs/latest-results.json`.
+ * Load rows from a JSON array (or `{ rows: [...] }`), CSV, or local `.xlsx` file.
+ * @param {string} filePath
+ * @param {{ sheetName?: string }} [options]
+ * @returns {Promise<Array<Record<string, unknown>>>}
+ */
+export async function loadInputRows(filePath, options = {}) {
+  const loaded = await loadInputSource(filePath, options);
+  return loaded.rows;
+}
+
+/**
+ * Persist structured run results for audit and optional future Sheets write-back.
+ * Writes only inside `runsDir`, never modifying input spreadsheets.
  * @param {string} runsDir
  * @param {string} runId
  * @param {Array<Record<string, unknown>>} results

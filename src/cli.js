@@ -1,8 +1,8 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DEFAULT_CONFIG } from './config.js';
-import { loadInputRows } from './sheets-io.js';
-import { validateAndDedupeRows } from './validation.js';
+import { loadInputSource } from './sheets-io.js';
+import { summarizeValidationReport, validateAndDedupeRows } from './validation.js';
 import {
   loadGoogleSheet,
   syncResultsToGoogleSheet,
@@ -22,6 +22,8 @@ function parseArgs(argv) {
   const flags = {
     input: DEFAULT_CONFIG.defaultInputPath,
     sheet: null,
+    sheetName: null,
+    summaryOnly: false,
     sync: true,
     switchAccount: false,
     browser: DEFAULT_CONFIG.browser,
@@ -46,6 +48,10 @@ function parseArgs(argv) {
       flags.input = requireNext('--input');
     } else if (arg === '--sheet') {
       flags.sheet = requireNext('--sheet');
+    } else if (arg === '--sheet-name') {
+      flags.sheetName = requireNext('--sheet-name');
+    } else if (arg === '--summary-only') {
+      flags.summaryOnly = true;
     } else if (arg === '--browser') {
       flags.browser = requireNext('--browser');
     } else if (arg === '--switch') {
@@ -90,7 +96,9 @@ Commands:
 
 Options:
   --sheet <url|id>        Load rows directly from Google Sheets (auto-syncs on --live)
-  --input <path>          Input JSON or CSV file (default: data/sample.template.json)
+  --input <path>          Input JSON, CSV, or local .xlsx file (read-only; never mutated)
+  --sheet-name <tab>      Worksheet tab name inside .xlsx (defaults to Prospects or first sheet)
+  --summary-only          Output summary & flagged review rows only in validate mode
   --browser <mode>        Browser to use: auto (Brave then Chrome), chrome, or brave
   --dry-run               Prepare note and screenshot, cancel before Send (default)
   --live                  Actually click Send on eligible profiles
@@ -110,8 +118,12 @@ async function loadSource(flags) {
       sheetMeta: loaded,
     };
   }
-  const rows = await loadInputRows(flags.input);
-  return { rows, sheetMeta: null };
+  const loaded = await loadInputSource(flags.input, { sheetName: flags.sheetName });
+  return {
+    rows: loaded.rows,
+    sheetMeta: null,
+    localMeta: loaded,
+  };
 }
 
 async function main() {
@@ -129,31 +141,36 @@ async function main() {
   }
 
   if (command === 'validate') {
-    const { rows, sheetMeta } = await loadSource(flags);
+    const { rows, sheetMeta, localMeta } = await loadSource(flags);
     const report = validateAndDedupeRows(rows, { maxNoteLength: flags.maxNoteLength });
-    const eligibleCount = report.filter((r) => r.eligible).length;
-    console.log(
-      JSON.stringify(
-        {
-          source: sheetMeta ? `${sheetMeta.source} (${sheetMeta.sheetTitle})` : flags.input,
-          total: report.length,
-          eligibleCount,
-          report,
-        },
-        null,
-        2,
-      ),
-    );
+    const summary = summarizeValidationReport(report);
+    const payload = {
+      source: sheetMeta
+        ? `${sheetMeta.source} (${sheetMeta.sheetTitle})`
+        : `${localMeta?.source || 'local'} (${localMeta?.sheetTitle || flags.input})`,
+      total: summary.total,
+      eligibleCount: summary.eligible,
+      summary,
+      ...(flags.summaryOnly
+        ? {
+            flaggedForReview: report.filter((r) => r.needsReview),
+            skippedPriorExport: report.filter((r) => r.priorExportMatch),
+            duplicates: report.filter((r) => r.isDuplicate),
+          }
+        : { report }),
+    };
+    console.log(JSON.stringify(payload, null, 2));
     return;
   }
 
   if (command === 'run') {
     const { runOutreachBatch } = await import('./linkedin-bot.js');
     const { rows, sheetMeta } = await loadSource(flags);
-    const shouldAutoSync = Boolean(sheetMeta?.spreadsheetId && flags.sync);
+    const shouldAutoSync = Boolean(sheetMeta?.spreadsheetId && flags.sync && !flags.dryRun);
 
     const outcome = await runOutreachBatch(rows, {
       ...flags,
+      writeBack: shouldAutoSync,
       onRowProcessed: shouldAutoSync
         ? (item) =>
             syncSingleRowToGoogleSheet({

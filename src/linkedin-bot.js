@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
 import { DEFAULT_CONFIG, STATUS } from './config.js';
-import { validateAndDedupeRows } from './validation.js';
+import { summarizeValidationReport, validateAndDedupeRows } from './validation.js';
 import { writeRunArtifacts } from './sheets-io.js';
 
 function randomInt(min, max) {
@@ -73,8 +73,18 @@ async function launchBrowserContext(config) {
   } else if (resolved.channel) {
     launchOptions.channel = resolved.channel;
   }
-  const context = await chromium.launchPersistentContext(resolved.profileDir, launchOptions);
-  return { context, resolved };
+  try {
+    const context = await chromium.launchPersistentContext(resolved.profileDir, launchOptions);
+    return { context, resolved };
+  } catch (err) {
+    const msg = String(err?.message || err);
+    if (/existing browser session|SingletonLock|already in use/i.test(msg)) {
+      throw new Error(
+        `The ${resolved.browserName} automation profile (${resolved.profileDir}) is already open in another window. Close that window and try again.`,
+      );
+    }
+    throw err;
+  }
 }
 
 async function isAuthOrChallenge(page) {
@@ -109,9 +119,9 @@ function getVisibleInviteDialog(page) {
         .locator('input[name="email"], textarea[name="message"], #custom-message, [aria-placeholder*="We know each other" i]')
         .or(
           page
-            .locator('button, a, h2, p')
+            .locator('button, a, h1, h2, h3, p, span')
             .filter({
-              hasText: /Add a note|Send without a note|Send invitation|Reactivate Premium|enter their email|^\s*Send\s*$/i,
+              hasText: /Add a note|Send without a note|Send invitation|Reactivate Premium|Start Premium|Try Premium|unlimited personalized invites|monthly custom invites|enter their email|^\s*Send\s*$/i,
             }),
         ),
     })
@@ -244,7 +254,32 @@ async function detectProfileAction(page) {
   return { state: 'UNKNOWN' };
 }
 
+async function handleMonthlyLimitReached(page, row, config, screenshotDir) {
+  let shotPath = null;
+  if (config.dryRun) {
+    await fs.mkdir(screenshotDir, { recursive: true });
+    shotPath = path.join(screenshotDir, `row-${row.rowNumber}-note-limit.png`);
+    await page.screenshot({ path: shotPath });
+  }
+  await closeOpenDialog(page);
+  return {
+    newStatus: row.previousStatus,
+    requestStatus: row.previousRequestStatus || 'Not Sent',
+    screenshotPath: shotPath,
+    haltReason: 'LinkedIn monthly personalized invitation limit reached (0 remaining)',
+    note: 'Halted: Monthly free personalized invitation limit reached (LinkedIn prompted for Premium)',
+  };
+}
+
 async function handleConnectionFlow(page, row, detected, config, screenshotDir) {
+  if (row.personalizedMessage.length > config.maxNoteLength) {
+    return {
+      newStatus: STATUS.NEEDS_REVIEW,
+      requestStatus: STATUS.NEEDS_REVIEW,
+      note: `Needs review: Note is ${row.personalizedMessage.length} chars (exceeds ${config.maxNoteLength}-char limit; not sent)`,
+    };
+  }
+
   await detected.connectLocator.evaluate((el) => {
     el.scrollIntoView({ block: 'center', inline: 'nearest' });
   }).catch(() => {});
@@ -317,33 +352,29 @@ async function handleConnectionFlow(page, row, detected, config, screenshotDir) 
   }
 
   const blockingLimitLocator =
-    'text=/0 personalized invitations remaining|no personalized invitations remaining|reached your monthly limit|out of personalized invitations/i';
+    'text=/0 personalized invitations remaining|no personalized invitations remaining|reached your monthly limit|out of personalized invitations|used all your monthly custom invites|send unlimited personalized invites with premium/i';
 
   // Only halt on monthly limit if no note textarea is present
   const noteSelector =
     '[aria-placeholder*="We know each other" i], [contenteditable="true"][role="textbox"], textarea[name="message"], #custom-message, textarea';
   let noteBox = dialog.locator(noteSelector).first();
+  const limitOnPageOrDialog = dialog
+    .locator(blockingLimitLocator)
+    .or(page.locator('.artdeco-modal:visible, dialog[open], [role="dialog"]:visible').locator(blockingLimitLocator))
+    .first();
 
   if (
     !(await noteBox.isVisible().catch(() => false)) &&
-    (await dialog.locator(blockingLimitLocator).first().isVisible().catch(() => false))
+    (await limitOnPageOrDialog.isVisible().catch(() => false))
   ) {
-    if (config.dryRun) {
-      await fs.mkdir(screenshotDir, { recursive: true });
-      const shotPath = path.join(screenshotDir, `row-${row.rowNumber}-note-limit.png`);
-      await page.screenshot({ path: shotPath });
-    }
-    await closeOpenDialog(page);
-    return {
-      newStatus: row.previousStatus,
-      requestStatus: row.previousRequestStatus || 'Not Sent',
-      haltReason: 'LinkedIn monthly personalized invitation limit reached (0 remaining)',
-      note: 'Halted: 0 personalized invitations remaining for this month',
-    };
+    return handleMonthlyLimitReached(page, row, config, screenshotDir);
   }
 
   if (!(await noteBox.isVisible().catch(() => false))) {
-    const addNoteBtn = dialog.locator('a, button').filter({ hasText: /^\s*Add a note\s*$/i }).first();
+    const addNoteBtn = dialog
+      .locator('a, button, div[role="button"]')
+      .filter({ hasText: /^\s*Add a note\s*$/i })
+      .first();
     if (!(await addNoteBtn.isVisible().catch(() => false))) {
       await closeOpenDialog(page);
       return {
@@ -368,31 +399,26 @@ async function handleConnectionFlow(page, row, detected, config, screenshotDir) 
 
     await addNoteBtn.click();
 
-    const activeDialog = getVisibleInviteDialog(page);
-    await activeDialog
-      .locator(noteSelector)
-      .or(activeDialog.locator(blockingLimitLocator))
+    await page
+      .locator(blockingLimitLocator)
+      .or(dialog.locator(noteSelector))
+      .or(page.locator('.artdeco-modal:visible, dialog[open], [role="dialog"]:visible').locator(noteSelector))
       .first()
       .waitFor({ state: 'visible', timeout: 8_000 })
       .catch(() => {});
 
+    const activeDialog = getVisibleInviteDialog(page);
     noteBox = activeDialog.locator(noteSelector).first();
+    const limitAfterClick = activeDialog
+      .locator(blockingLimitLocator)
+      .or(page.locator('.artdeco-modal:visible, dialog[open], [role="dialog"]:visible').locator(blockingLimitLocator))
+      .first();
+
     if (
       !(await noteBox.isVisible().catch(() => false)) &&
-      (await activeDialog.locator(blockingLimitLocator).first().isVisible().catch(() => false))
+      (await limitAfterClick.isVisible().catch(() => false))
     ) {
-      if (config.dryRun) {
-        await fs.mkdir(screenshotDir, { recursive: true });
-        const shotPath = path.join(screenshotDir, `row-${row.rowNumber}-note-limit.png`);
-        await page.screenshot({ path: shotPath });
-      }
-      await closeOpenDialog(page);
-      return {
-        newStatus: row.previousStatus,
-        requestStatus: row.previousRequestStatus || 'Not Sent',
-        haltReason: 'LinkedIn monthly personalized invitation limit reached (0 remaining)',
-        note: 'Halted: 0 personalized invitations remaining for this month',
-      };
+      return handleMonthlyLimitReached(page, row, config, screenshotDir);
     }
   }
 
@@ -404,8 +430,8 @@ async function handleConnectionFlow(page, row, detected, config, screenshotDir) 
     }
     await closeOpenDialog(page);
     return {
-      newStatus: row.previousStatus,
-      requestStatus: STATUS.ERROR,
+      newStatus: STATUS.FAILED,
+      requestStatus: STATUS.FAILED,
       isError: true,
       note: 'Error: Note textarea did not appear after clicking "Add a note"',
     };
@@ -417,7 +443,7 @@ async function handleConnectionFlow(page, row, detected, config, screenshotDir) 
 
   const activeDlg = getVisibleInviteDialog(page);
   const sendBtnCheck = activeDlg
-    .locator('button, a')
+    .locator('button, a, div[role="button"]')
     .filter({ hasText: /^\s*Send(\s+invitation)?\s*$/i })
     .first();
   if (await sendBtnCheck.isDisabled().catch(() => false)) {
@@ -445,14 +471,14 @@ async function handleConnectionFlow(page, row, detected, config, screenshotDir) 
   }
 
   const sendBtn = activeDlg
-    .locator('button, a')
+    .locator('button, a, div[role="button"]')
     .filter({ hasText: /^\s*Send(\s+invitation)?\s*$/i })
     .first();
   if (await sendBtn.isDisabled().catch(() => true)) {
     await closeOpenDialog(page);
     return {
-      newStatus: row.previousStatus,
-      requestStatus: STATUS.ERROR,
+      newStatus: STATUS.FAILED,
+      requestStatus: STATUS.FAILED,
       isError: true,
       note: 'Error: Send button remained disabled after filling personalized note',
     };
@@ -599,12 +625,20 @@ export async function runOutreachBatch(rawRows, userConfig = {}) {
   const screenshotDir = path.join(config.runsDir, 'screenshots', runId);
 
   const validated = validateAndDedupeRows(rawRows, { maxNoteLength: config.maxNoteLength });
+  const validationSummary = summarizeValidationReport(validated);
+  const writeBackEnabled = Boolean(onRowProcessed && !config.dryRun && config.writeBack !== false);
 
   const results = [];
   const eligibleRows = [];
 
+  const rowMeta = (row) => ({
+    ...(row.id ? { id: row.id } : {}),
+    ...(row.company ? { company: row.company } : {}),
+    ...(row.title ? { title: row.title } : {}),
+  });
+
   const pushResult = async (item, { notifySheet = false } = {}) => {
-    if (notifySheet && onRowProcessed) {
+    if (notifySheet && writeBackEnabled) {
       try {
         const syncOutcome = await onRowProcessed(item);
         if (syncOutcome && typeof syncOutcome === 'object') {
@@ -622,19 +656,50 @@ export async function runOutreachBatch(rawRows, userConfig = {}) {
 
   for (const row of validated) {
     if (!row.eligible) {
-      await pushResult({
-        rowNumber: row.rowNumber,
-        name: row.name,
-        profileUrl: row.profileUrl,
-        previousStatus: row.previousStatus,
-        newStatus: row.valid ? row.previousStatus : STATUS.ERROR,
-        requestStatus: row.isDuplicate
-          ? STATUS.SKIPPED
-          : row.previousRequestStatus || (row.valid ? row.previousStatus : STATUS.ERROR),
-        skippedBeforeVisit: !row.isDuplicate && row.valid,
-        note: row.skipReason,
-        updatedAt: new Date().toISOString(),
-      });
+      if (row.priorExportMatch) {
+        await pushResult({
+          rowNumber: row.rowNumber,
+          ...rowMeta(row),
+          name: row.name,
+          profileUrl: row.profileUrl,
+          previousStatus: row.previousStatus,
+          newStatus: STATUS.SKIPPED_PRIOR_EXPORT,
+          requestStatus: STATUS.SKIPPED_PRIOR_EXPORT,
+          priorExportMatch: true,
+          skippedBeforeVisit: true,
+          note: row.skipReason,
+          updatedAt: new Date().toISOString(),
+        });
+      } else if (row.needsReview) {
+        await pushResult({
+          rowNumber: row.rowNumber,
+          ...rowMeta(row),
+          name: row.name,
+          profileUrl: row.profileUrl,
+          previousStatus: row.previousStatus,
+          newStatus: STATUS.NEEDS_REVIEW,
+          requestStatus: STATUS.NEEDS_REVIEW,
+          needsReview: true,
+          skippedBeforeVisit: true,
+          note: row.skipReason,
+          updatedAt: new Date().toISOString(),
+        });
+      } else {
+        await pushResult({
+          rowNumber: row.rowNumber,
+          ...rowMeta(row),
+          name: row.name,
+          profileUrl: row.profileUrl,
+          previousStatus: row.previousStatus,
+          newStatus: row.valid ? row.previousStatus : STATUS.ERROR,
+          requestStatus: row.isDuplicate
+            ? STATUS.SKIPPED
+            : row.previousRequestStatus || (row.valid ? row.previousStatus : STATUS.ERROR),
+          skippedBeforeVisit: !row.isDuplicate && row.valid,
+          note: row.skipReason,
+          updatedAt: new Date().toISOString(),
+        });
+      }
     } else {
       eligibleRows.push(row);
     }
@@ -645,6 +710,7 @@ export async function runOutreachBatch(rawRows, userConfig = {}) {
   for (const row of overflowRows) {
     await pushResult({
       rowNumber: row.rowNumber,
+      ...rowMeta(row),
       name: row.name,
       profileUrl: row.profileUrl,
       previousStatus: row.previousStatus,
@@ -661,6 +727,7 @@ export async function runOutreachBatch(rawRows, userConfig = {}) {
       dryRun: config.dryRun,
       processed: 0,
       skipped: results.length,
+      validationSummary,
       haltedReason: null,
     };
     const artifacts = await writeRunArtifacts(config.runsDir, runId, results, summary);
@@ -728,6 +795,7 @@ export async function runOutreachBatch(rawRows, userConfig = {}) {
           await pushResult(
             {
               rowNumber: row.rowNumber,
+              ...rowMeta(row),
               name: row.name,
               profileUrl: row.profileUrl,
               previousStatus: row.previousStatus,
@@ -742,6 +810,7 @@ export async function runOutreachBatch(rawRows, userConfig = {}) {
           await pushResult(
             {
               rowNumber: row.rowNumber,
+              ...rowMeta(row),
               name: row.name,
               profileUrl: row.profileUrl,
               previousStatus: row.previousStatus,
@@ -756,6 +825,7 @@ export async function runOutreachBatch(rawRows, userConfig = {}) {
           await pushResult(
             {
               rowNumber: row.rowNumber,
+              ...rowMeta(row),
               name: row.name,
               profileUrl: row.profileUrl,
               previousStatus: row.previousStatus,
@@ -780,6 +850,7 @@ export async function runOutreachBatch(rawRows, userConfig = {}) {
           await pushResult(
             {
               rowNumber: row.rowNumber,
+              ...rowMeta(row),
               name: row.name,
               profileUrl: row.profileUrl,
               previousStatus: row.previousStatus,
@@ -800,16 +871,24 @@ export async function runOutreachBatch(rawRows, userConfig = {}) {
           }
         }
       } catch (err) {
+        const msg = String(err?.message || err);
+        const browserClosed =
+          page.isClosed() || /target (page, context or browser )?has been closed/i.test(msg);
         await pushResult({
           rowNumber: row.rowNumber,
+          ...rowMeta(row),
           name: row.name,
           profileUrl: row.profileUrl,
           previousStatus: row.previousStatus,
-          newStatus: row.previousStatus,
-          requestStatus: STATUS.ERROR,
-          note: `Error: ${err.message}`,
+          newStatus: browserClosed ? row.previousStatus : STATUS.FAILED,
+          requestStatus: browserClosed ? STATUS.ERROR : STATUS.FAILED,
+          note: browserClosed ? 'Halted: Browser window was closed' : `Error: ${msg}`,
           updatedAt: new Date().toISOString(),
         });
+        if (browserClosed) {
+          haltedReason = 'Browser window was closed';
+          break;
+        }
       }
 
       // Persist incremental results after each visited row so mid-run exits never lose progress
@@ -817,10 +896,11 @@ export async function runOutreachBatch(rawRows, userConfig = {}) {
         dryRun: config.dryRun,
         processed: i + 1,
         totalRows: rawRows.length,
+        validationSummary,
         haltedReason,
       });
 
-      if (i < batch.length - 1 && !shouldStop()) {
+      if (i < batch.length - 1 && !shouldStop() && !haltedReason && !page.isClosed()) {
         const waitMs = randomInt(config.minDelayMs, config.maxDelayMs);
         console.log(`Waiting ${Math.round(waitMs / 1000)}s before next profile...`);
         onProgress({ type: 'waiting', waitMs, nextRowNumber: batch[i + 1].rowNumber });
@@ -841,6 +921,7 @@ export async function runOutreachBatch(rawRows, userConfig = {}) {
     dryRun: config.dryRun,
     processed: visitedCount,
     totalRows: rawRows.length,
+    validationSummary,
     haltedReason,
   };
   const artifacts = await writeRunArtifacts(config.runsDir, runId, results, summary);

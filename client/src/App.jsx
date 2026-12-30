@@ -165,6 +165,57 @@ export default function App() {
     }
   };
 
+  const handleUploadFile = async (file) => {
+    const ext = file.name.split('.').pop()?.toLowerCase();
+    setLoadingSheet(true);
+    setSheetBanner({ kind: 'info', text: `Reading "${file.name}" (read-only)...` });
+    try {
+      let res;
+      if (ext === 'csv') {
+        const csvText = await file.text();
+        res = await fetch('/api/sheets/import-csv', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileName: file.name,
+            csvText,
+            maxNoteLength: config.maxNoteLength,
+          }),
+        });
+      } else {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        let binary = '';
+        const chunkSize = 0x8000;
+        for (let i = 0; i < bytes.length; i += chunkSize) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+        }
+        const base64 = btoa(binary);
+        res = await fetch('/api/sheets/import-xlsx', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileName: file.name,
+            base64,
+            maxNoteLength: config.maxNoteLength,
+          }),
+        });
+      }
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Failed to read file');
+      setSheetUrl('');
+      setSheet(data);
+      setOutcomesByRow({});
+      setSheetBanner({
+        kind: 'success',
+        text: `Loaded ${data.preview.total} rows from "${data.sheetTitle || file.name}" (${data.preview.eligible} eligible, ${data.preview.skippedPriorExport || 0} prior-export skipped, ${data.preview.needsReview || 0} flagged for review).`,
+      });
+    } catch (err) {
+      setSheetBanner({ kind: 'error', text: err.message });
+    } finally {
+      setLoadingSheet(false);
+    }
+  };
+
   const handleOpenAuth = async () => {
     const res = await fetch('/api/auth', {
       method: 'POST',
@@ -264,6 +315,7 @@ export default function App() {
         sheetUrl={sheetUrl}
         onSheetUrlChange={setSheetUrl}
         onLoadSheet={handleLoadSheet}
+        onUploadFile={handleUploadFile}
         loading={loadingSheet}
         sheet={sheet}
         banner={sheetBanner}

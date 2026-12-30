@@ -3,10 +3,12 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DEFAULT_CONFIG } from './config.js';
-import { validateAndDedupeRows } from './validation.js';
-import { parseCsv } from './sheets-io.js';
+import { summarizeValidationReport, validateAndDedupeRows } from './validation.js';
+import { parseCsvTable } from './sheets-io.js';
+import { parseXlsxBuffer } from './xlsx-reader.js';
 import {
   loadGoogleSheet,
+  resolveTargetStatusForSheet,
   syncResultsToGoogleSheet,
   syncSingleRowToGoogleSheet,
 } from './gsheets-bridge.js';
@@ -52,28 +54,18 @@ async function tryServeStatic(pathname, res) {
   return false;
 }
 
-const state = {
-  sheet: null,
-  running: false,
-  authOpening: false,
-  stopRequested: false,
-  activeRowNumber: null,
-  waitMessage: null,
-  lastRun: null,
-};
-
-const sseClients = new Set();
-
-function broadcast(event, payload) {
-  const data = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
-  for (const res of sseClients) {
-    res.write(data);
-  }
-}
+const MAX_JSON_BODY_BYTES = 25 * 1024 * 1024;
 
 async function readJsonBody(req) {
   const chunks = [];
+  let totalBytes = 0;
   for await (const chunk of req) {
+    totalBytes += chunk.length;
+    if (totalBytes > MAX_JSON_BODY_BYTES) {
+      const err = new Error('Request payload too large (max 25 MB).');
+      err.statusCode = 413;
+      throw err;
+    }
     chunks.push(chunk);
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
@@ -115,25 +107,28 @@ async function hasSavedBraveSession() {
 function buildValidatedPreview(rows, maxNoteLength = 200) {
   const validated = validateAndDedupeRows(rows, { maxNoteLength });
   return {
-    total: validated.length,
-    eligible: validated.filter((r) => r.eligible).length,
-    invalid: validated.filter((r) => !r.valid).length,
+    ...summarizeValidationReport(validated),
     rows: validated,
   };
 }
 
-function applyResultToSheetRows(result) {
-  if (!state.sheet?.rawRows || !result) return;
-  const target = state.sheet.rawRows.find((r) => r.rowNumber === result.rowNumber);
+function applyResultToSheetRows(sheetState, result) {
+  if (!sheetState?.rawRows || !result) return;
+  const target = sheetState.rawRows.find((r) => r.rowNumber === result.rowNumber);
   if (!target) return;
   const hasReqStatusCol = 'Connection Request Status' in target || 'connectionRequestStatus' in target;
-  const effectiveStatus =
-    !hasReqStatusCol && result.requestStatus === 'Skipped' && result.newStatus === 'Not Connected'
-      ? 'Skipped'
-      : result.newStatus;
+  const effectiveStatus = resolveTargetStatusForSheet(result, { hasReqStatusCol });
 
-  if (effectiveStatus && effectiveStatus !== 'Error' && !result.deferred && !result.skippedBeforeVisit) {
-    if ('Connection Status' in target || !('status' in target)) {
+  if (
+    effectiveStatus &&
+    effectiveStatus !== 'Error' &&
+    effectiveStatus !== 'Needs Review' &&
+    !result.deferred &&
+    !result.skippedBeforeVisit
+  ) {
+    if ('Outreach status (editable)' in target) {
+      target['Outreach status (editable)'] = effectiveStatus;
+    } else if ('Connection Status' in target || !('status' in target)) {
       target['Connection Status'] = effectiveStatus;
     } else {
       target.status = effectiveStatus;
@@ -142,6 +137,7 @@ function applyResultToSheetRows(result) {
   if (
     result.requestStatus &&
     result.requestStatus !== 'Dry Run - Ready' &&
+    result.requestStatus !== 'Needs Review' &&
     !result.deferred &&
     !result.skippedBeforeVisit
   ) {
@@ -152,6 +148,29 @@ function applyResultToSheetRows(result) {
 }
 
 export function createAppServer({ port = PORT } = {}) {
+  const state = {
+    sheet: null,
+    running: false,
+    authOpening: false,
+    stopRequested: false,
+    activeRowNumber: null,
+    waitMessage: null,
+    lastRun: null,
+  };
+
+  const sseClients = new Set();
+
+  function broadcast(event, payload) {
+    const data = `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const res of sseClients) {
+      try {
+        res.write(data);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  }
+
   const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${port}`);
   const pathname = reqUrl.pathname;
@@ -210,6 +229,10 @@ export function createAppServer({ port = PORT } = {}) {
     }
 
     if (req.method === 'POST' && pathname === '/api/sheets/load') {
+      if (state.running) {
+        sendJson(res, 409, { error: 'Stop the active run before loading another sheet.' });
+        return;
+      }
       const body = await readJsonBody(req);
       const maxNoteLength = Number(body.maxNoteLength || 200);
       const loaded = await loadGoogleSheet(body.url);
@@ -229,18 +252,53 @@ export function createAppServer({ port = PORT } = {}) {
     }
 
     if (req.method === 'POST' && pathname === '/api/sheets/import-csv') {
+      if (state.running) {
+        sendJson(res, 409, { error: 'Stop the active run before loading another sheet.' });
+        return;
+      }
       const body = await readJsonBody(req);
       const maxNoteLength = Number(body.maxNoteLength || 200);
-      const rows = parseCsv(String(body.csvText || ''));
-      const headers = rows.length > 0 ? Object.keys(rows[0]).filter((k) => k !== 'rowNumber') : [];
-      const preview = buildValidatedPreview(rows, maxNoteLength);
+      const parsedTable = parseCsvTable(String(body.csvText || ''));
+      const preview = buildValidatedPreview(parsedTable.rows, maxNoteLength);
       state.sheet = {
         url: '',
-        source: 'pasted-csv',
+        source: 'local-csv',
+        readOnly: true,
         spreadsheetId: null,
-        sheetTitle: 'CSV Import',
-        headers,
-        rawRows: rows,
+        sheetTitle: body.fileName ? String(body.fileName) : 'CSV Import',
+        headers: parsedTable.headers,
+        rawRows: parsedTable.rows,
+        preview,
+      };
+      state.lastRun = null;
+      sendJson(res, 200, state.sheet);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/sheets/import-xlsx') {
+      if (state.running) {
+        sendJson(res, 409, { error: 'Stop the active run before loading another sheet.' });
+        return;
+      }
+      const body = await readJsonBody(req);
+      if (!body.base64 || typeof body.base64 !== 'string') {
+        sendJson(res, 400, { error: 'Missing base64 .xlsx payload.' });
+        return;
+      }
+      const maxNoteLength = Number(body.maxNoteLength || 200);
+      const buffer = Buffer.from(body.base64, 'base64');
+      const parsed = parseXlsxBuffer(buffer, { sheetName: body.sheetName || undefined });
+      const preview = buildValidatedPreview(parsed.rows, maxNoteLength);
+      state.sheet = {
+        url: '',
+        source: 'local-xlsx',
+        fileName: body.fileName ? String(body.fileName) : 'Workbook.xlsx',
+        readOnly: true,
+        spreadsheetId: null,
+        sheetTitle: parsed.sheetTitle,
+        availableSheets: parsed.availableSheets,
+        headers: parsed.headers,
+        rawRows: parsed.rows,
         preview,
       };
       state.lastRun = null;
@@ -299,7 +357,8 @@ export function createAppServer({ port = PORT } = {}) {
 
       const body = await readJsonBody(req);
       const dryRun = body.dryRun !== false;
-      const autoSync = Boolean(body.autoSync ?? !dryRun) && Boolean(state.sheet.spreadsheetId);
+      const autoSync =
+        Boolean(body.autoSync ?? !dryRun) && Boolean(state.sheet.spreadsheetId) && !state.sheet.readOnly;
       const maxPerRun = Math.max(1, Math.min(25, Number(body.maxPerRun || 5)));
       const maxNoteLength = Math.max(50, Math.min(300, Number(body.maxNoteLength || 200)));
       const minDelayMs = Math.max(2, Number(body.minDelaySec || (dryRun ? 8 : 45))) * 1000;
@@ -317,6 +376,7 @@ export function createAppServer({ port = PORT } = {}) {
       const sheetMeta = state.sheet;
       runOutreachBatch(state.sheet.rawRows, {
         dryRun,
+        writeBack: autoSync,
         maxPerRun,
         maxNoteLength,
         minDelayMs,
@@ -341,7 +401,7 @@ export function createAppServer({ port = PORT } = {}) {
             if (idx >= 0) state.lastRun.results[idx] = evt.result;
             else state.lastRun.results.push(evt.result);
             if (!dryRun || evt.result.newStatus === 'Accepted' || evt.result.newStatus === 'Pending') {
-              applyResultToSheetRows(evt.result);
+              applyResultToSheetRows(state.sheet, evt.result);
               state.sheet.preview = buildValidatedPreview(state.sheet.rawRows, maxNoteLength);
               evt.preview = state.sheet.preview;
             }

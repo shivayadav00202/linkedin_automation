@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { parseCsv, loadInputRows, writeRunArtifacts } from '../src/sheets-io.js';
+import { parseCsv, parseCsvTable, loadInputSource, loadInputRows, writeRunArtifacts } from '../src/sheets-io.js';
+import { buildSampleProspectWorkbook } from './fixtures/sample-workbook.js';
 
 test('parseCsv handles quoted fields with commas, escaped quotes, and multiline notes', () => {
   const csv = [
@@ -51,8 +52,38 @@ test('loadInputRows and writeRunArtifacts round-trip JSON inputs and run results
     const latest = JSON.parse(await fs.readFile(artifacts.latestPath, 'utf8'));
     assert.equal(latest.dryRun, true);
     assert.equal(latest.results[0].newStatus, 'Dry Run - Ready');
+
+    const xlsxPath = path.join(tmpDir, 'prospects.xlsx');
+    await fs.writeFile(xlsxPath, buildSampleProspectWorkbook());
+    const xlsxLoaded = await loadInputSource(xlsxPath);
+    assert.equal(xlsxLoaded.source, 'local-xlsx');
+    assert.equal(xlsxLoaded.sheetTitle, 'Prospects');
+    assert.equal(xlsxLoaded.headerRowNumber, 7);
+    assert.equal(xlsxLoaded.rows.length, 2);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('parseCsvTable detects offset Row-7 headers with leading blank column A', () => {
+  const csv = [
+    ',Senior HR banner',
+    '',
+    ',ID,Person,LinkedIn URL,Outreach status (editable),Suggested LinkedIn opener',
+    ',1234,Alex,http://www.linkedin.com/in/alex-example,Not contacted / verify prior status,"Hi Alex!"',
+  ].join('\n');
+
+  const table = parseCsvTable(csv);
+  assert.equal(table.headerRowNumber, 3);
+  assert.equal(table.headers[0], '');
+  assert.equal(table.headers[3], 'LinkedIn URL');
+  assert.equal(table.rows.length, 1);
+  assert.equal(table.rows[0].rowNumber, 4);
+  assert.equal(table.rows[0].Person, 'Alex');
+
+  const bomCsv = '\uFEFFPerson,LinkedIn URL,Outreach status (editable),Suggested LinkedIn opener\nAlex,http://www.linkedin.com/in/alex-example,Not Connected,Hi';
+  const bomTable = parseCsvTable(bomCsv);
+  assert.equal(bomTable.headers[0], 'Person');
+  assert.equal(bomTable.rows[0].Person, 'Alex');
 });
 

@@ -3,7 +3,7 @@ import path from 'node:path';
 export const DEFAULT_CONFIG = {
   dryRun: true,
   maxPerRun: 5,
-  maxNoteLength: 300,
+  maxNoteLength: 200,
   minDelayMs: 45_000,
   maxDelayMs: 120_000,
   navigationTimeoutMs: 30_000,
@@ -23,6 +23,9 @@ export const STATUS = {
   PENDING: 'Pending',
   ACCEPTED: 'Accepted',
   SKIPPED: 'Skipped',
+  SKIPPED_PRIOR_EXPORT: 'Skipped - Prior Export',
+  FAILED: 'Failed',
+  NEEDS_REVIEW: 'Needs Review',
   DRY_RUN_READY: 'Dry Run - Ready',
   ERROR: 'Error',
 };

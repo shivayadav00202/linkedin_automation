@@ -7,6 +7,7 @@ import {
   validatePersonalizedMessage,
   validateRow,
   validateAndDedupeRows,
+  summarizeValidationReport,
 } from '../src/validation.js';
 import { STATUS } from '../src/config.js';
 
@@ -121,5 +122,100 @@ test('validateAndDedupeRows prevents duplicate requests to the same canonical pr
   assert.equal(report[1].eligible, false);
   assert.equal(report[1].isDuplicate, true);
   assert.match(report[1].skipReason, /Duplicate profile URL.*row #2/);
+});
+
+test('supports manager prospect list columns, prior-export skip, long-note review flagging, and status values', () => {
+  assert.equal(normalizeStatus('Not contacted / verify prior status'), STATUS.NOT_CONNECTED);
+  assert.equal(normalizeStatus('Pending'), STATUS.PENDING);
+  assert.equal(normalizeStatus('Accepted'), STATUS.ACCEPTED);
+  assert.equal(normalizeStatus('Skipped - Prior Export'), STATUS.SKIPPED_PRIOR_EXPORT);
+  assert.equal(normalizeStatus('Failed'), STATUS.FAILED);
+
+  assert.equal(checkEligibility('Not contacted / verify prior status').eligible, true);
+  assert.equal(checkEligibility('Skipped - Prior Export').eligible, false);
+  assert.equal(checkEligibility('Failed').eligible, false);
+
+  const longNote = `Hi Sam, curious how ${'A'.repeat(185)}`;
+  assert.equal(longNote.length > 200, true);
+
+  const rows = [
+    {
+      rowNumber: 8,
+      ID: '1234',
+      Person: 'Alex Rivera',
+      Company: 'Acme Corp',
+      'Current title (Apollo)': 'Head HR / CHRO',
+      'Previous list / outreach status': 'Not in prior 1,000 export',
+      'LinkedIn URL': 'http://www.linkedin.com/in/alex-rivera-example',
+      'Suggested LinkedIn opener': 'Hi Alex, short opener under 200 chars.',
+      'Outreach status (editable)': 'Not contacted / verify prior status',
+      'Work email (if available)': 'ignored@example.com',
+    },
+    {
+      rowNumber: 11,
+      ID: '1237',
+      Person: 'Jordan Patel',
+      Company: 'Beta Labs',
+      'Previous list / outreach status': 'Matches prior 1,000 export',
+      'LinkedIn URL': 'http://www.linkedin.com/in/jordan-patel-example',
+      'Suggested LinkedIn opener': 'Hi Jordan, short opener.',
+      'Outreach status (editable)': 'Not contacted / verify prior status',
+    },
+    {
+      rowNumber: 70,
+      ID: '1300',
+      Person: 'Sam Morgan',
+      Company: 'DeltaTech',
+      'Previous list / outreach status': 'Not in prior 1,000 export',
+      'LinkedIn URL': 'http://www.linkedin.com/in/sam-morgan-example',
+      'Suggested LinkedIn opener': longNote,
+      'Outreach status (editable)': 'Not contacted / verify prior status',
+    },
+    {
+      rowNumber: 179,
+      ID: '1418',
+      Person: 'Taylor Quinn',
+      'Previous list / outreach status': 'Not in prior 1,000 export',
+      'LinkedIn URL': 'http://www.linkedin.com/in/taylor-quinn™-example',
+      'Suggested LinkedIn opener': 'Hi Taylor!',
+      'Outreach status (editable)': 'Not contacted / verify prior status',
+    },
+    {
+      rowNumber: 568,
+      ID: '1820',
+      Person: 'Taylor Quinn',
+      'Previous list / outreach status': 'Not in prior 1,000 export',
+      'LinkedIn URL': 'http://www.linkedin.com/in/taylor-quinn%e2%84%a2-example',
+      'Suggested LinkedIn opener': 'Hi Taylor!',
+      'Outreach status (editable)': 'Not contacted / verify prior status',
+    },
+  ];
+
+  const report = validateAndDedupeRows(rows, { maxNoteLength: 200 });
+  const summary = summarizeValidationReport(report);
+
+  assert.equal(summary.total, 5);
+  assert.equal(summary.eligible, 2);
+  assert.equal(summary.skippedPriorExport, 1);
+  assert.equal(summary.needsReview, 1);
+  assert.equal(summary.duplicates, 1);
+
+  assert.equal(report[0].eligible, true);
+  assert.equal(report[0].id, '1234');
+  assert.equal(report[0].company, 'Acme Corp');
+
+  assert.equal(report[1].eligible, false);
+  assert.equal(report[1].priorExportMatch, true);
+  assert.equal(report[1].targetStatus, STATUS.SKIPPED_PRIOR_EXPORT);
+
+  assert.equal(report[2].eligible, false);
+  assert.equal(report[2].needsReview, true);
+  assert.equal(report[2].targetStatus, STATUS.NEEDS_REVIEW);
+  assert.equal(report[2].personalizedMessage, longNote);
+
+  assert.equal(report[3].eligible, true);
+  assert.equal(report[4].eligible, false);
+  assert.equal(report[4].isDuplicate, true);
+  assert.match(report[4].skipReason, /row #179/);
 });
 
