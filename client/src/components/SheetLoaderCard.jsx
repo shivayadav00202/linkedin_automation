@@ -6,6 +6,7 @@ export function SheetLoaderCard({
   onLoadSheet,
   onUploadFile,
   loading,
+  isRunning = false,
   sheet,
   banner,
 }) {
@@ -35,12 +36,14 @@ export function SheetLoaderCard({
       <form className="row-flex" onSubmit={handleSubmit}>
         <input
           className="grow"
-          type="url"
+          type="text"
+          inputMode="url"
           placeholder="https://docs.google.com/spreadsheets/d/.../edit"
           value={sheetUrl}
           onChange={(e) => onSheetUrlChange(e.target.value)}
+          disabled={loading || isRunning}
         />
-        <button className="btn-primary" type="submit" disabled={loading}>
+        <button className="btn-primary" type="submit" disabled={loading || isRunning}>
           {loading ? 'Loading...' : 'Load Sheet'}
         </button>
         <input
@@ -54,7 +57,7 @@ export function SheetLoaderCard({
           className="btn-secondary"
           type="button"
           onClick={() => fileInputRef.current?.click()}
-          disabled={loading}
+          disabled={loading || isRunning}
         >
           Upload .xlsx / .csv
         </button>

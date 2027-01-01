@@ -4,7 +4,7 @@ import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { stdin as inputStream, stdout as outputStream } from 'node:process';
 import { DEFAULT_CONFIG } from './config.js';
-import { loadInputSource } from './sheets-io.js';
+import { loadInputSource, loadOutreachHistory } from './sheets-io.js';
 import { summarizeValidationReport, validateAndDedupeRows } from './validation.js';
 import {
   loadGoogleSheet,
@@ -29,14 +29,15 @@ export function parseArgs(argv) {
     summaryOnly: false,
     requireApproval: DEFAULT_CONFIG.requireApproval,
     fallbackSendWithoutNote: DEFAULT_CONFIG.fallbackSendWithoutNote,
+    useHistory: true,
     sync: true,
     switchAccount: false,
     browser: DEFAULT_CONFIG.browser,
     dryRun: true,
     maxPerRun: DEFAULT_CONFIG.maxPerRun,
     maxNoteLength: DEFAULT_CONFIG.maxNoteLength,
-    minDelayMs: DEFAULT_CONFIG.minDelayMs,
-    maxDelayMs: DEFAULT_CONFIG.maxDelayMs,
+    minDelayMs: undefined,
+    maxDelayMs: undefined,
     minActionDelayMs: DEFAULT_CONFIG.minActionDelayMs,
     maxActionDelayMs: DEFAULT_CONFIG.maxActionDelayMs,
   };
@@ -63,6 +64,8 @@ export function parseArgs(argv) {
       flags.requireApproval = true;
     } else if (arg === '--no-fallback-without-note') {
       flags.fallbackSendWithoutNote = false;
+    } else if (arg === '--no-history') {
+      flags.useHistory = false;
     } else if (arg === '--browser') {
       flags.browser = requireNext('--browser');
     } else if (arg === '--switch') {
@@ -95,6 +98,12 @@ export function parseArgs(argv) {
     }
   }
 
+  if (flags.minDelayMs === undefined) {
+    flags.minDelayMs = flags.dryRun ? DEFAULT_CONFIG.dryRunMinDelayMs : DEFAULT_CONFIG.minDelayMs;
+  }
+  if (flags.maxDelayMs === undefined) {
+    flags.maxDelayMs = flags.dryRun ? DEFAULT_CONFIG.dryRunMaxDelayMs : DEFAULT_CONFIG.maxDelayMs;
+  }
   if (flags.maxDelayMs < flags.minDelayMs) {
     flags.maxDelayMs = flags.minDelayMs;
   }
@@ -126,10 +135,13 @@ Options:
   --no-sync               Disable automatic per-row Google Sheet updates during --live --sheet
   --require-approval         Pause before each invite/preview and prompt for manual approval
   --no-fallback-without-note Halt instead of sending without a note when note quota is reached
+  --no-history               Ignore runs/outreach-history.json during validate
   --max <n>               Max eligible profiles per batch (default: ${DEFAULT_CONFIG.maxPerRun}, max: ${DEFAULT_CONFIG.maxBatchLimit})
   --max-note-chars <n>    Max personalized note characters (default: ${DEFAULT_CONFIG.maxNoteLength})
-  --min-delay <sec>       Min seconds between profiles (default: ${DEFAULT_CONFIG.minDelayMs / 1000})
-  --max-delay <sec>       Max seconds between profiles (default: ${DEFAULT_CONFIG.maxDelayMs / 1000})
+  --min-delay <sec>       Min seconds between profiles (default: ${DEFAULT_CONFIG.minDelayMs / 1000} live, ${DEFAULT_CONFIG.dryRunMinDelayMs / 1000} dry-run)
+  --max-delay <sec>       Max seconds between profiles (default: ${DEFAULT_CONFIG.maxDelayMs / 1000} live, ${DEFAULT_CONFIG.dryRunMaxDelayMs / 1000} dry-run)
+  --min-action-delay <ms> Min ms between intra-workflow steps (default: ${DEFAULT_CONFIG.minActionDelayMs})
+  --max-action-delay <ms> Max ms between intra-workflow steps (default: ${DEFAULT_CONFIG.maxActionDelayMs})
 `);
 }
 
@@ -242,7 +254,13 @@ export async function runCli(
 
   if (command === 'validate') {
     const { rows, sheetMeta, localMeta } = await loadSource(flags);
-    const report = validateAndDedupeRows(rows, { maxNoteLength: flags.maxNoteLength });
+    const outreachHistory = flags.useHistory
+      ? await loadOutreachHistory(path.join(DEFAULT_CONFIG.runsDir, 'outreach-history.json'))
+      : {};
+    const report = validateAndDedupeRows(rows, {
+      maxNoteLength: flags.maxNoteLength,
+      outreachHistory,
+    });
     const summary = summarizeValidationReport(report);
     const payload = {
       source: sheetMeta

@@ -1,14 +1,14 @@
 # LinkedIn Connection Manager
 
-Automates personalized LinkedIn connection requests from a Google Sheet using **Playwright (Brave or Google Chrome persistent session)**, a **minimal React UI**, and **Google Sheets integration** with preview mode, deduplication, and safety guardrails.
+Automates cautious, personalized LinkedIn connection requests from a Google Sheet or read-only local workbook (`.xlsx` / `.csv` / `.json`) using **Playwright (Brave or Google Chrome persistent session)**, a **minimal React UI**, and **Google Sheets integration** with preview mode, manual approval/review controls, note-quota fallback, deduplication, and safety guardrails.
 
 ## Architecture
 
-1. **Google Sheets (`src/gsheets-bridge.js`):** Reads rows directly via the `gsheets` CLI (or CSV export for link-shared sheets) and writes back `Connection Status` and `Connection Request Status` per processed row.
-2. **Validation & Deduplication (`src/validation.js`):** Normalizes LinkedIn `/in/` URLs, enforces character limits (`200` free / `300` Premium), skips already-handled rows (`Sent`, `Pending`, `Accepted`, `Skipped`), and blocks duplicate profile URLs in the same sheet.
-3. **Browser Automation (`src/linkedin-bot.js`):** Uses Brave (`C:\Program Files\BraveSoftware\Brave-Browser\Application\brave.exe` + `.brave-profile/`) when installed, and **automatically falls back to Google Chrome** (`channel: 'chrome'` + `.chrome-profile/`) if Brave is absent (or force Chrome via `--browser chrome` / `BROWSER=chrome`).
-4. **React Web UI (`client/` + `src/server.js`):** Simple light-mode dashboard (`http://127.0.0.1:3456`) with 3 core inputs (`Google Sheet link`, `Mode`, `Max profiles`) and live progress updates.
-5. **Audit Logs (`runs/`):** Writes per-row JSONL trails, `runs/latest-results.json`, and preview screenshots.
+1. **Google Sheets & Local Workbooks (`src/gsheets-bridge.js`, `src/sheets-io.js`, `src/xlsx-reader.js`):** Reads rows directly via the `gsheets` CLI (or CSV export for link-shared sheets) as well as read-only local `.xlsx` / `.csv` / `.json` files (never modifying source workbooks), and syncs processed status columns back to Google Sheets.
+2. **Validation & Deduplication (`src/validation.js`):** Normalizes LinkedIn `/in/` URLs, auto-skips rows matching prior outreach exports (`Skipped - Prior Export`), flags notes over `200` chars (`Needs Review`) without trimming, skips already-handled rows (`Sent`, `Pending`, `Accepted`, `Message Sent`, `Skipped`), and blocks duplicates across both the loaded sheet and `runs/outreach-history.json`.
+3. **Browser Automation (`src/linkedin-bot.js`):** Uses Brave when installed (`.brave-profile/`) and **automatically falls back to Google Chrome** (`channel: 'chrome'` + `.chrome-profile/`) if Brave is absent (or force Chrome via `--browser chrome` / `BROWSER=chrome`). Uses event-based DOM waits, contextual moderate variable delays, `"Send without a note"` fallback when note quota is reached, and unmodified post-acceptance follow-up DMs.
+4. **React Web UI (`client/` + `src/server.js`):** Light-mode dashboard (`http://127.0.0.1:3456`) with Google Sheet link or `.xlsx`/`.csv` upload, batch/delay bounds, manual approval & security review gates, Pause/Resume/Stop controls, filters, pagination, and preview modal.
+5. **Audit Logs (`runs/`):** Writes incremental per-row JSONL trails, `runs/latest-results.json`, `runs/outreach-history.json`, and preview screenshots.
 
 ## Setup (New Machine)
 
@@ -31,9 +31,9 @@ npm run ui
 ```
 
 Open `http://127.0.0.1:3456`:
-1. Paste your Google Sheet URL and click **Load Sheet**.
+1. Paste your Google Sheet URL (or click **Upload .xlsx / .csv**) and review validation counts.
 2. Keep **Preview only (0 sent)** selected and click **Run Preview** to verify rows safely.
-3. Switch Mode to **Send invites (Live)** and click **Send Invites** when ready.
+3. Switch Mode to **Send invites (Live)**, configure delays / batch size / manual approval as needed, and click **Send Invites** when ready.
 
 ### Option 2: CLI
 
@@ -44,15 +44,15 @@ npm run run:live -- --sheet "<GOOGLE_SHEET_URL>" --max 5 --max-note-chars 200
 npm run sync -- --sheet "<GOOGLE_SHEET_URL>"
 ```
 
-*(Pass `--input data/sample.template.json` instead of `--sheet` to run against local JSON/CSV files, and `--no-sync` to disable automatic per-row Google Sheet updates during `--live --sheet`.)*
+*(Pass `--input data/sample.template.json` or a local `.xlsx`/`.csv` instead of `--sheet`, `--require-approval` for step-by-step confirmation, `--no-fallback-without-note` to halt at note quota, `--no-history` on `validate` to ignore `runs/outreach-history.json`, and `--no-sync` to disable automatic per-row Google Sheet updates during `--live --sheet`.)*
 
 ## Safety Guardrails Built In
 
 - **Preview by default:** `Send` is never clicked unless Live mode (`--live` or `Send invites (Live)`) is explicitly selected.
-- **Duplicate prevention:** Automatically skips rows already marked `Sent`, `Pending`, `Accepted`, or `Skipped`, as well as duplicate profile URLs.
-- **Scoped selectors:** Profile actions are scoped to the top profile card (`main section:first-of-type`) so sidebar suggestions are never clicked.
-- **Auto-halt on risk:** Stops automatically on login redirects, CAPTCHAs/security checks, weekly limit toasts, or `0 personalized invitations remaining`.
-- **Safe defaults:** Live runs pace requests with `45–120` second random delays and cap batches (`--max 5` default).
+- **Duplicate prevention:** Automatically skips rows already marked `Sent`, `Pending`, `Accepted`, `Message Sent`, `Skipped`, or `Skipped - Prior Export`, as well as duplicate profile URLs in the sheet or local history.
+- **Scoped selectors & event-based waits:** Profile actions are scoped to the top profile card (`main section:first-of-type`) and wait for DOM actionability and modal readiness before interacting.
+- **Auto-pause on risk:** Pauses for manual review on login redirects, CAPTCHAs/security checks, weekly/messaging limit warnings, or account restrictions without attempting to bypass security checks.
+- **Safe moderate variable defaults:** Live runs pace requests with `12–40s` contextual variable delays (`2–7s` dry-run, `500–1,800ms` intra-step) and cap batches (`--max 5` default, `20` hard cap).
 
 ## Testing
 

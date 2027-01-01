@@ -148,6 +148,15 @@ function isRateLimitError(err) {
   );
 }
 
+export function formatGsheetsError(err) {
+  if (isRateLimitError(err)) {
+    return 'Google Sheets API rate limit reached (429). Wait ~30-60 seconds and try again, or upload the local .xlsx / .csv file.';
+  }
+  const raw = String(err?.stderr || err?.message || err || '').trim();
+  const stripped = raw.replace(/\r?\nUsage:\s*[\s\S]*$/i, '').trim();
+  return stripped || 'Unknown Google Sheets CLI error';
+}
+
 async function runGsheetsCli(args, { maxRetries = 3 } = {}) {
   let attempt = 0;
   while (true) {
@@ -161,10 +170,13 @@ async function runGsheetsCli(args, { maxRetries = 3 } = {}) {
     } catch (err) {
       attempt += 1;
       if (attempt <= maxRetries && isRateLimitError(err)) {
-        await sleep(1500 * attempt);
+        await sleep(2_000 * attempt);
         continue;
       }
-      throw err;
+      const enriched = new Error(formatGsheetsError(err));
+      enriched.stderr = err?.stderr;
+      enriched.cause = err;
+      throw enriched;
     }
   }
 }
@@ -229,9 +241,9 @@ export async function loadGoogleSheet(urlOrId, { cliRunner = runGsheetsCli } = {
         rows: parsedTable.rows,
       };
     } catch {
-      const msg = cliErr.stderr || cliErr.message || String(cliErr);
+      const cleanMsg = formatGsheetsError(cliErr);
       throw new Error(
-        `Could not read Google Sheet via gsheets CLI (${msg.trim()}). Make sure gsheets is signed in or the sheet is link-shared.`,
+        `Could not read Google Sheet (${cleanMsg}). Make sure gsheets is signed in or the sheet is link-shared.`,
       );
     }
   }

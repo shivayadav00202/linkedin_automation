@@ -1,4 +1,4 @@
-export function HeaderBar({ authReady, authOpening, onOpenAuth }) {
+export function HeaderBar({ authReady, authOpening, isRunning = false, onOpenAuth }) {
   const statusText = authOpening
     ? 'LinkedIn login open...'
     : authReady
@@ -18,7 +18,7 @@ export function HeaderBar({ authReady, authOpening, onOpenAuth }) {
           className="btn-secondary btn-sm"
           type="button"
           onClick={onOpenAuth}
-          disabled={authOpening}
+          disabled={authOpening || isRunning}
         >
           {authReady ? 'Switch account' : 'Sign in'}
         </button>

@@ -45,7 +45,11 @@ export function ProfilesTable({
   }, [rows, outcomesByRow]);
 
   const filteredRows = useMemo(() => {
-    if (filter === 'eligible') return rows.filter((r) => r.eligible);
+    if (filter === 'eligible') {
+      return rows.filter(
+        (r) => r.eligible && outcomesByRow[r.rowNumber]?.newStatus !== 'Manual Review Required',
+      );
+    }
     if (filter === 'review') {
       return rows.filter(
         (r) => r.needsReview || outcomesByRow[r.rowNumber]?.newStatus === 'Manual Review Required',

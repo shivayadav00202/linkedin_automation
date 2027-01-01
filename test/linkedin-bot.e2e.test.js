@@ -3,7 +3,13 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { resolveBrowserLaunchConfig, runOutreachBatch } from '../src/linkedin-bot.js';
+import {
+  chooseBetweenProspectDelay,
+  resolveBrowserLaunchConfig,
+  resolveTimingConfig,
+  runOutreachBatch,
+  sampleVariedDelay,
+} from '../src/linkedin-bot.js';
 import { syncSingleRowToGoogleSheet } from '../src/gsheets-bridge.js';
 
 const HEADERS = [
@@ -156,6 +162,212 @@ const LIMIT_REACHED_HTML = buildProfilePage(`
     });
   </script>
 `);
+
+test('resolveTimingConfig provides moderate variable defaults and respects custom bounds', () => {
+  const dryTiming = resolveTimingConfig({ dryRun: true });
+  assert.deepEqual(dryTiming, {
+    minDelayMs: 2_000,
+    maxDelayMs: 7_000,
+    minActionDelayMs: 500,
+    maxActionDelayMs: 1_800,
+  });
+
+  const liveTiming = resolveTimingConfig({ dryRun: false });
+  assert.deepEqual(liveTiming, {
+    minDelayMs: 12_000,
+    maxDelayMs: 40_000,
+    minActionDelayMs: 500,
+    maxActionDelayMs: 1_800,
+  });
+
+  const clamped = resolveTimingConfig({
+    dryRun: false,
+    minDelayMs: 12_000,
+    maxDelayMs: 5_000,
+    minActionDelayMs: 900,
+    maxActionDelayMs: 400,
+  });
+  assert.deepEqual(clamped, {
+    minDelayMs: 12_000,
+    maxDelayMs: 12_000,
+    minActionDelayMs: 900,
+    maxActionDelayMs: 900,
+  });
+});
+
+test('sampleVariedDelay and chooseBetweenProspectDelay mix moderate baseline with occasional shorter and longer pauses cleanly', () => {
+  // Shorter pause stays in lower 35% of range
+  const shortDelay = sampleVariedDelay(10_000, 30_000, { mode: 'short', randomFn: () => 0.99 });
+  assert.ok(shortDelay >= 10_000 && shortDelay <= 17_000);
+
+  // Longer breather stays in upper 35% of range
+  const longerDelay = sampleVariedDelay(10_000, 30_000, { mode: 'longer', randomFn: () => 0 });
+  assert.ok(longerDelay >= 23_000 && longerDelay <= 30_000);
+
+  // Moderate mode picks center most of the time, occasional short (roll < 0.15) or longer (roll > 0.85)
+  const centerVal = sampleVariedDelay(10_000, 30_000, { mode: 'moderate', randomFn: () => 0.5 });
+  assert.ok(centerVal >= 15_000 && centerVal <= 25_000);
+  const occasionalShort = sampleVariedDelay(10_000, 30_000, { mode: 'moderate', randomFn: () => 0.05 });
+  assert.ok(occasionalShort >= 10_000 && occasionalShort <= 16_000);
+  const occasionalLong = sampleVariedDelay(10_000, 30_000, { mode: 'moderate', randomFn: () => 0.95 });
+  assert.ok(occasionalLong >= 24_000 && occasionalLong <= 30_000);
+
+  // Contextual selector uses short after skipped/passive visits and longer breather on 4th active outreach
+  const passiveDelay = chooseBetweenProspectDelay(
+    { dryRun: false },
+    { requestStatus: 'Skipped' },
+    1,
+    { randomFn: () => 0.5 },
+  );
+  assert.equal(passiveDelay.mode, 'short');
+  assert.ok(passiveDelay.waitMs >= 12_000 && passiveDelay.waitMs <= 21_800);
+
+  const breatherDelay = chooseBetweenProspectDelay(
+    { dryRun: false },
+    { requestStatus: 'Sent' },
+    4,
+    { randomFn: () => 0.5 },
+  );
+  assert.equal(breatherDelay.mode, 'longer');
+  assert.ok(breatherDelay.waitMs >= 30_200 && breatherDelay.waitMs <= 40_000);
+});
+
+test('runOutreachBatch executes workflow steps sequentially with configurable variable intra-step and between-prospect delays (mocked)', async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'li-seq-timing-'));
+  const profileDir = path.join(tmpRoot, 'brave-profile');
+  const runsDir = path.join(tmpRoot, 'runs');
+
+  const eventsTimeline = [];
+  // Simulates async UI readiness: Connect button enables 80ms after load; note textarea mounts 70ms after Add a note
+  const SEQUENTIAL_HTML = buildProfilePage(`
+    <h1>Sequential Prospect</h1>
+    <button type="button" aria-label="Invite Sequential Prospect to connect" id="conn-btn" disabled>Connect</button>
+    <script>
+      setTimeout(() => {
+        const btn = document.getElementById('conn-btn');
+        btn.disabled = false;
+        console.log('TIMELINE:' + JSON.stringify({ step: 'profile_ready', ts: Date.now() }));
+      }, 80);
+      document.getElementById('conn-btn').addEventListener('click', (e) => {
+        e.preventDefault();
+        console.log('TIMELINE:' + JSON.stringify({ step: 'connect_clicked', ts: Date.now() }));
+        const dlg = document.createElement('dialog');
+        dlg.setAttribute('open', '');
+        dlg.innerHTML = '<button type="button" id="add-note">Add a note</button>';
+        document.body.appendChild(dlg);
+        document.getElementById('add-note').addEventListener('click', () => {
+          console.log('TIMELINE:' + JSON.stringify({ step: 'add_note_clicked', ts: Date.now() }));
+          setTimeout(() => {
+            dlg.innerHTML = '<textarea name="message" id="msg"></textarea><button type="button" id="send" disabled>Send</button>';
+            const ta = document.getElementById('msg');
+            const send = document.getElementById('send');
+            ta.addEventListener('input', () => {
+              send.disabled = ta.value.trim().length === 0;
+            });
+            send.addEventListener('click', () => {
+              console.log('TIMELINE:' + JSON.stringify({ step: 'send_clicked', ts: Date.now(), msgLen: ta.value.length }));
+              dlg.remove();
+              document.getElementById('conn-btn').outerHTML = '<button type="button" aria-label="Pending">Pending</button>';
+              console.log('TIMELINE:' + JSON.stringify({ step: 'pending_rendered', ts: Date.now() }));
+            });
+          }, 70);
+        });
+      });
+    </script>
+  `);
+
+  const rows = [
+    {
+      rowNumber: 2,
+      Person: 'Sequential One',
+      'LinkedIn URL': 'https://www.linkedin.com/in/seq-one/',
+      'Suggested LinkedIn opener': 'Hi One, testing sequential flow!',
+      'Outreach status (editable)': 'Not Connected',
+    },
+    {
+      rowNumber: 3,
+      Person: 'Sequential Two',
+      'LinkedIn URL': 'https://www.linkedin.com/in/seq-two/',
+      'Suggested LinkedIn opener': 'Hi Two, testing sequential flow!',
+      'Outreach status (editable)': 'Not Connected',
+    },
+  ];
+
+  const waitingEvents = [];
+  const rowDoneTimes = [];
+  const rowStartTimes = [];
+
+  try {
+    const outcome = await runOutreachBatch(rows, {
+      dryRun: false,
+      headless: true,
+      disableHistory: true,
+      minDelayMs: 90,
+      maxDelayMs: 220,
+      minActionDelayMs: 60,
+      maxActionDelayMs: 140,
+      profileDir,
+      runsDir,
+      onProgress: (evt) => {
+        if (evt.type === 'waiting') waitingEvents.push({ waitMs: evt.waitMs, mode: evt.mode });
+        if (evt.type === 'row_start') rowStartTimes.push(Date.now());
+        if (evt.type === 'row_done' && !evt.result.skippedBeforeVisit) rowDoneTimes.push(Date.now());
+      },
+      onContextCreated: async (context) => {
+        const attach = (p) => {
+          p.on('console', (msg) => {
+            const text = msg.text();
+            if (text.startsWith('TIMELINE:')) {
+              eventsTimeline.push(JSON.parse(text.slice('TIMELINE:'.length)));
+            }
+          });
+        };
+        context.pages().forEach(attach);
+        context.on('page', attach);
+        await context.route('https://www.linkedin.com/**', async (route) => {
+          const url = route.request().url();
+          if (url === 'https://www.linkedin.com/feed/') {
+            return route.fulfill({ status: 200, contentType: 'text/html', body: '<html><body>Feed</body></html>' });
+          }
+          return route.fulfill({ status: 200, contentType: 'text/html', body: SEQUENTIAL_HTML });
+        });
+      },
+    });
+
+    assert.equal(outcome.summary.processed, 2);
+    assert.equal(outcome.summary.statusCounts.sent, 2);
+    assert.deepEqual(
+      eventsTimeline.map((e) => e.step),
+      [
+        'profile_ready',
+        'connect_clicked',
+        'add_note_clicked',
+        'send_clicked',
+        'pending_rendered',
+        'profile_ready',
+        'connect_clicked',
+        'add_note_clicked',
+        'send_clicked',
+        'pending_rendered',
+      ],
+    );
+
+    // Every intra-workflow gap respected minActionDelayMs (>= 45ms allowing timer jitter) & completed in order
+    for (const pairStart of [0, 5]) {
+      assert.ok(eventsTimeline[pairStart + 1].ts - eventsTimeline[pairStart].ts >= 45);
+      assert.ok(eventsTimeline[pairStart + 2].ts - eventsTimeline[pairStart + 1].ts >= 45);
+      assert.ok(eventsTimeline[pairStart + 3].ts - eventsTimeline[pairStart + 2].ts >= 45);
+    }
+
+    // Inter-prospect wait event falls strictly within configured [90, 220] bounds
+    assert.equal(waitingEvents.length, 1);
+    assert.ok(waitingEvents[0].waitMs >= 90 && waitingEvents[0].waitMs <= 220);
+    assert.ok(['moderate', 'short', 'longer'].includes(waitingEvents[0].mode));
+    assert.ok(rowStartTimes[1] - rowDoneTimes[0] >= 80);
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
 
 test('runOutreachBatch handles direct connect, More->TipTap, deduplication, status detection, limit halt, and per-row Sheet sync', async () => {
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'li-e2e-'));
@@ -1581,6 +1793,121 @@ test('runOutreachBatch supports note-quota Send-without-a-note fallback, post-ac
     assert.equal(s4r13.requestStatus, 'Dry Run - Ready (No Note)');
     assert.equal(s4r14.requestStatus, 'Dry Run - DM Ready');
     assert.equal(enterPressedPrematurely, false);
+
+    // Stage 5: Network failure / route abort on first row saves Failed incrementally and recovers cleanly for next row!
+    const recoveryOutcome = await runOutreachBatch(
+      [
+        {
+          rowNumber: 15,
+          Person: 'Failing Network User',
+          'LinkedIn URL': 'https://www.linkedin.com/in/failing-network-user/',
+          'Suggested LinkedIn opener': 'Hi Fail!',
+          'Outreach status (editable)': 'Not Connected',
+        },
+        {
+          rowNumber: 16,
+          Person: 'Recovery Connect User',
+          'LinkedIn URL': 'https://www.linkedin.com/in/recovery-connect-user/',
+          'Suggested LinkedIn opener': 'Hi Recovery!',
+          'Outreach status (editable)': 'Not Connected',
+        },
+      ],
+      {
+        dryRun: false,
+        headless: true,
+        disableHistory: true,
+        navigationTimeoutMs: 2_000,
+        minDelayMs: 20,
+        maxDelayMs: 20,
+        minActionDelayMs: 10,
+        maxActionDelayMs: 15,
+        profileDir,
+        runsDir,
+        onContextCreated: async (context) => {
+          await context.route('https://www.linkedin.com/**', async (route) => {
+            const url = route.request().url();
+            if (url === 'https://www.linkedin.com/feed/') {
+              return route.fulfill({ status: 200, contentType: 'text/html', body: '<html><body>Feed</body></html>' });
+            }
+            if (url.includes('failing-network-user')) {
+              return route.abort('connectionreset');
+            }
+            return route.fulfill({ status: 200, contentType: 'text/html', body: DIRECT_CONNECT_HTML });
+          });
+        },
+      },
+    );
+
+    const r15 = recoveryOutcome.results.find((r) => r.rowNumber === 15);
+    const r16 = recoveryOutcome.results.find((r) => r.rowNumber === 16);
+    assert.equal(r15.newStatus, 'Failed');
+    assert.equal(r15.requestStatus, 'Failed');
+    assert.match(r15.note, /Error:/);
+    assert.equal(r16.newStatus, 'Pending');
+    assert.equal(r16.requestStatus, 'Sent');
+    const savedLatest = JSON.parse(await fs.readFile(recoveryOutcome.artifacts.latestPath, 'utf8'));
+    assert.equal(savedLatest.results.length, 2);
+
+    // Stage 6: Outer sidebar promo text matching "Start...Premium" cannot abort modal note composer hydration prematurely
+    const SIDEBAR_INTERFERENCE_HTML = `<!doctype html><html><head><meta charset="utf-8" /></head><body>
+      <main><section style="padding:32px">
+        <h1>Sidebar Conflict Prospect</h1>
+        <a href="#" aria-label="Invite Sidebar Conflict Prospect to connect" id="conn-btn">Connect</a>
+      </section></main>
+      <aside id="sidebar-ad" style="display:none"><p>Startup Life — Explore Premium profiles</p></aside>
+      <script>
+        document.getElementById('conn-btn').addEventListener('click', (e) => {
+          e.preventDefault();
+          const dlg = document.createElement('dialog');
+          dlg.setAttribute('open', '');
+          dlg.innerHTML = '<a href="#" id="add-note">Add a note</a>';
+          document.body.appendChild(dlg);
+          document.getElementById('add-note').addEventListener('click', (ev) => {
+            ev.preventDefault();
+            dlg.innerHTML = '<span>Loading...</span>';
+            setTimeout(() => { document.getElementById('sidebar-ad').style.display = 'block'; }, 10);
+            setTimeout(() => {
+              dlg.innerHTML = '<textarea name="message" id="msg"></textarea><button type="button" id="send-btn" disabled>Send</button>';
+              const ta = document.getElementById('msg');
+              const sb = document.getElementById('send-btn');
+              ta.addEventListener('input', () => { sb.disabled = ta.value.trim().length === 0; });
+            }, 90);
+          });
+        });
+      </script>
+    </body></html>`;
+    const sidebarOutcome = await runOutreachBatch(
+      [
+        {
+          rowNumber: 17,
+          Person: 'Sidebar Conflict Prospect',
+          'LinkedIn URL': 'https://www.linkedin.com/in/sidebar-conflict/',
+          'Suggested LinkedIn opener': 'Hi Sidebar Check!',
+          'Outreach status (editable)': 'Not Connected',
+        },
+      ],
+      {
+        dryRun: true,
+        headless: true,
+        disableHistory: true,
+        minDelayMs: 20,
+        maxDelayMs: 20,
+        minActionDelayMs: 10,
+        maxActionDelayMs: 15,
+        profileDir,
+        runsDir,
+        onContextCreated: async (context) => {
+          await context.route('https://www.linkedin.com/**', async (route) => {
+            const url = route.request().url();
+            if (url === 'https://www.linkedin.com/feed/') {
+              return route.fulfill({ status: 200, contentType: 'text/html', body: '<html><body>Feed</body></html>' });
+            }
+            return route.fulfill({ status: 200, contentType: 'text/html', body: SIDEBAR_INTERFERENCE_HTML });
+          });
+        },
+      },
+    );
+    assert.equal(sidebarOutcome.results[0].requestStatus, 'Dry Run - Ready');
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }

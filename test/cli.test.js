@@ -50,6 +50,27 @@ test('CLI parseArgs caps batch size to maxBatchLimit and enables manual approval
   assert.equal(flags.maxPerRun, 20);
   assert.equal(flags.minDelayMs, 15_000);
   assert.equal(flags.maxDelayMs, 45_000);
+
+  const dryDefaults = parseArgs(['run']);
+  assert.equal(dryDefaults.flags.dryRun, true);
+  assert.equal(dryDefaults.flags.minDelayMs, 2_000);
+  assert.equal(dryDefaults.flags.maxDelayMs, 7_000);
+  assert.equal(dryDefaults.flags.minActionDelayMs, 500);
+  assert.equal(dryDefaults.flags.maxActionDelayMs, 1_800);
+
+  const liveDefaults = parseArgs([
+    'run',
+    '--live',
+    '--min-action-delay',
+    '700',
+    '--max-action-delay',
+    '1400',
+  ]);
+  assert.equal(liveDefaults.flags.dryRun, false);
+  assert.equal(liveDefaults.flags.minDelayMs, 12_000);
+  assert.equal(liveDefaults.flags.maxDelayMs, 40_000);
+  assert.equal(liveDefaults.flags.minActionDelayMs, 700);
+  assert.equal(liveDefaults.flags.maxActionDelayMs, 1400);
 });
 
 test('CLI interactive prompters handle approve, skip, quit, Ctrl+C/EOF, security resume, and non-TTY safety', async () => {

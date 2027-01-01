@@ -9,6 +9,7 @@ import {
   planRowCellUpdates,
   syncResultsToGoogleSheet,
   escapeCellValue,
+  formatGsheetsError,
 } from '../src/gsheets-bridge.js';
 
 test('extractSpreadsheetId parses standard Google Sheets URLs and bare IDs', () => {
@@ -413,5 +414,18 @@ test('syncResultsToGoogleSheet marks synced rows incrementally so retries skip a
     ['mutate', 'write', 'SHEET_123', "'Tracker'!C3", 'Pending'],
     ['mutate', 'write', 'SHEET_123', "'Tracker'!E3", 'Sent'],
   ]);
+
+  assert.match(
+    formatGsheetsError({
+      stderr: 'Error: googleapi: Error 429: Quota exceeded\nUsage:\n  gsheets readonly read-all',
+    }),
+    /Google Sheets API rate limit reached \(429\)/i,
+  );
+  assert.equal(
+    formatGsheetsError({
+      stderr: 'Error: permission denied\nUsage:\n  gsheets readonly read-all [flags]',
+    }),
+    'Error: permission denied',
+  );
 });
 

@@ -154,9 +154,21 @@ function applyResultToSheetRows(sheetState, result) {
   }
 }
 
+function clampNumber(raw, fallback, min, max) {
+  if (raw === undefined || raw === null || raw === '') return fallback;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.max(min, Math.min(max, num));
+}
+
 export function createAppServer({
   port = PORT,
   batchRunner = runOutreachBatch,
+  authRunner = runInteractiveAuth,
+  authChecker = hasSavedBraveSession,
+  googleSheetLoader = loadGoogleSheet,
+  googleRowSyncer = syncSingleRowToGoogleSheet,
+  googleSheetSyncer = syncResultsToGoogleSheet,
   runsDir = DEFAULT_CONFIG.runsDir,
 } = {}) {
   const state = {
@@ -232,7 +244,7 @@ export function createAppServer({
     }
 
     if (req.method === 'GET' && pathname === '/api/status') {
-      const authReady = await hasSavedBraveSession();
+      const authReady = await authChecker();
       const { browserName } = resolveBrowserLaunchConfig();
       sendJson(res, 200, {
         authReady,
@@ -284,7 +296,7 @@ export function createAppServer({
       const maxNoteLength = Number(body.maxNoteLength || 200);
       let loaded;
       try {
-        loaded = await loadGoogleSheet(body.url);
+        loaded = await googleSheetLoader(body.url);
       } catch (err) {
         if (/Invalid Google Sheet URL|Please provide a Google Sheet/i.test(err.message)) {
           err.statusCode = 400;
@@ -353,6 +365,10 @@ export function createAppServer({
         err.statusCode = 400;
         throw err;
       }
+      if (!parsed.rows.length) {
+        sendJson(res, 400, { error: 'No prospect rows found in Excel file.' });
+        return;
+      }
       const preview = await buildValidatedPreview(parsed.rows, maxNoteLength, runsDir);
       state.sheet = {
         url: '',
@@ -378,20 +394,9 @@ export function createAppServer({
       }
       const body = await readJsonBody(req).catch(() => ({}));
       const switchAccount =
-        typeof body.switchAccount === 'boolean' ? body.switchAccount : await hasSavedBraveSession();
+        typeof body.switchAccount === 'boolean' ? body.switchAccount : await authChecker();
 
       state.authOpening = true;
-      broadcast('auth_started', { switchAccount });
-      runInteractiveAuth({ switchAccount })
-        .then(async (result) => {
-          state.authOpening = false;
-          const authReady = typeof result?.signedIn === 'boolean' ? result.signedIn : await hasSavedBraveSession();
-          broadcast('auth_done', { authReady });
-        })
-        .catch((err) => {
-          state.authOpening = false;
-          broadcast('auth_error', { error: err.message });
-        });
       const { browserName } = resolveBrowserLaunchConfig();
       sendJson(res, 202, {
         ok: true,
@@ -401,6 +406,17 @@ export function createAppServer({
           ? `Previous LinkedIn session cleared. Sign into your new account in ${browserName}.`
           : `${browserName} opened for manual LinkedIn login.`,
       });
+      broadcast('auth_started', { switchAccount });
+      authRunner({ switchAccount })
+        .then(async (result) => {
+          state.authOpening = false;
+          const authReady = typeof result?.signedIn === 'boolean' ? result.signedIn : await authChecker();
+          broadcast('auth_done', { authReady });
+        })
+        .catch((err) => {
+          state.authOpening = false;
+          broadcast('auth_error', { error: err.message });
+        });
       return;
     }
 
@@ -422,19 +438,27 @@ export function createAppServer({
 
       const body = await readJsonBody(req);
       const dryRun = body.dryRun !== false;
+      const requestedAutoSync = body.autoSync !== undefined ? Boolean(body.autoSync) : !dryRun;
       const autoSync =
-        Boolean(body.autoSync ?? !dryRun) && Boolean(state.sheet.spreadsheetId) && !state.sheet.readOnly;
-      const maxPerRun = Math.max(
-        1,
-        Math.min(DEFAULT_CONFIG.maxBatchLimit, Number(body.maxPerRun || DEFAULT_CONFIG.maxPerRun)),
-      );
-      const maxNoteLength = Math.max(50, Math.min(300, Number(body.maxNoteLength || 200)));
+        requestedAutoSync && Boolean(state.sheet.spreadsheetId) && !state.sheet.readOnly;
+      const maxPerRun = clampNumber(body.maxPerRun, DEFAULT_CONFIG.maxPerRun, 1, DEFAULT_CONFIG.maxBatchLimit);
+      const maxNoteLength = clampNumber(body.maxNoteLength, 200, 50, 300);
       const minDelayFloor = dryRun ? 2 : 10;
       const minDelayMs =
-        Math.max(minDelayFloor, Math.min(300, Number(body.minDelaySec ?? (dryRun ? 8 : 45)))) * 1000;
+        clampNumber(body.minDelaySec, dryRun ? 2 : 12, minDelayFloor, 300) * 1000;
       const maxDelayMs = Math.max(
         minDelayMs,
-        Math.min(300_000, Math.max(minDelayMs, Number(body.maxDelaySec ?? (dryRun ? 15 : 120)) * 1000)),
+        clampNumber(body.maxDelaySec, dryRun ? 7 : 40, minDelayFloor, 300) * 1000,
+      );
+      const minActionDelayMs = clampNumber(
+        body.minActionDelayMs,
+        DEFAULT_CONFIG.minActionDelayMs,
+        0,
+        10_000,
+      );
+      const maxActionDelayMs = Math.max(
+        minActionDelayMs,
+        clampNumber(body.maxActionDelayMs, DEFAULT_CONFIG.maxActionDelayMs, 0, 10_000),
       );
       const requireApproval = Boolean(body.requireApproval);
       const fallbackSendWithoutNote = body.fallbackSendWithoutNote !== false;
@@ -448,10 +472,30 @@ export function createAppServer({
       state.stopRequested = false;
       state.activeRowNumber = null;
       state.waitMessage = null;
-      state.lastRun = { dryRun, results: [], summary: null };
+      const runConfig = {
+        dryRun,
+        autoSync: requestedAutoSync,
+        maxPerRun,
+        maxNoteLength,
+        minDelaySec: Math.round(minDelayMs / 1000),
+        maxDelaySec: Math.round(maxDelayMs / 1000),
+        minActionDelayMs,
+        maxActionDelayMs,
+        requireApproval,
+        fallbackSendWithoutNote,
+      };
+      state.lastRun = { dryRun, runConfig, results: [], summary: null };
 
-      // Re-validate preview with chosen maxNoteLength
-      state.sheet.preview = await buildValidatedPreview(state.sheet.rawRows, maxNoteLength, runsDir);
+      // Re-validate preview with chosen maxNoteLength and preserve outreachHistory during live progress updates
+      const runOutreachHistory = await loadOutreachHistory(path.join(runsDir, 'outreach-history.json'));
+      const activePreview = validateAndDedupeRows(state.sheet.rawRows, {
+        maxNoteLength,
+        outreachHistory: runOutreachHistory,
+      });
+      state.sheet.preview = {
+        ...summarizeValidationReport(activePreview),
+        rows: activePreview,
+      };
 
       const sheetMeta = state.sheet;
       batchRunner(state.sheet.rawRows, {
@@ -461,17 +505,13 @@ export function createAppServer({
         maxNoteLength,
         minDelayMs,
         maxDelayMs,
+        minActionDelayMs,
+        maxActionDelayMs,
         requireApproval,
         fallbackSendWithoutNote,
         runsDir,
         ...(body.headless !== undefined ? { headless: Boolean(body.headless) } : {}),
         ...(body.runsDir ? { runsDir: String(body.runsDir) } : {}),
-        ...(body.minActionDelayMs !== undefined
-          ? { minActionDelayMs: Math.max(0, Number(body.minActionDelayMs)) }
-          : {}),
-        ...(body.maxActionDelayMs !== undefined
-          ? { maxActionDelayMs: Math.max(0, Number(body.maxActionDelayMs)) }
-          : {}),
         ...(typeof body.onContextCreated === 'function'
           ? { onContextCreated: body.onContextCreated }
           : {}),
@@ -505,7 +545,7 @@ export function createAppServer({
         },
         onRowProcessed: autoSync
           ? (item) =>
-              syncSingleRowToGoogleSheet({
+              googleRowSyncer({
                 spreadsheetId: sheetMeta.spreadsheetId,
                 sheetTitle: sheetMeta.sheetTitle,
                 headers: sheetMeta.headers,
@@ -530,7 +570,23 @@ export function createAppServer({
               evt.result.newStatus === 'Message Sent'
             ) {
               applyResultToSheetRows(state.sheet, evt.result);
-              const syncPreview = validateAndDedupeRows(state.sheet.rawRows, { maxNoteLength });
+              if (!dryRun && !evt.result.skippedBeforeVisit && !evt.result.isDuplicate) {
+                const canon = evt.result.profileUrl?.toLowerCase();
+                if (canon) {
+                  runOutreachHistory[canon] = {
+                    status: evt.result.newStatus,
+                    requestStatus: evt.result.requestStatus,
+                    followUpStatus: evt.result.followUpStatus || '',
+                    sentWithoutNote: Boolean(evt.result.sentWithoutNote),
+                    messageSent:
+                      evt.result.newStatus === 'Message Sent' || Boolean(evt.result.messageSent),
+                  };
+                }
+              }
+              const syncPreview = validateAndDedupeRows(state.sheet.rawRows, {
+                maxNoteLength,
+                outreachHistory: runOutreachHistory,
+              });
               state.sheet.preview = {
                 ...summarizeValidationReport(syncPreview),
                 rows: syncPreview,
@@ -549,6 +605,9 @@ export function createAppServer({
             state.paused = false;
             state.pauseReason = null;
             state.manualReview = null;
+            if (typeof evt.signedIn === 'boolean') {
+              broadcast('auth_state', { authReady: evt.signedIn });
+            }
           } else if (evt.type === 'run_finished') {
             state.activeRowNumber = null;
             state.waitMessage = null;
@@ -560,6 +619,7 @@ export function createAppServer({
             state.manualReview = null;
             state.lastRun = {
               dryRun,
+              runConfig: state.lastRun?.runConfig || null,
               summary: evt.summary,
               results: evt.results,
               artifacts: evt.artifacts,
@@ -586,8 +646,8 @@ export function createAppServer({
           state.activeRowNumber = null;
           state.waitMessage = null;
           resolveWaiters('stop', 'stop');
-          const authReady = await hasSavedBraveSession();
-          broadcast('auth_done', { authReady });
+          const authReady = await authChecker();
+          broadcast('auth_state', { authReady });
           broadcast('run_error', { error: err.message });
         });
 
@@ -647,7 +707,7 @@ export function createAppServer({
         return;
       }
       state.pendingApproval = null;
-      state.runStatus = decision === 'stop' ? 'idle' : 'running';
+      state.runStatus = 'running';
       if (decision === 'stop') state.stopRequested = true;
       const fn = approvalWaiter;
       approvalWaiter = null;
@@ -676,7 +736,7 @@ export function createAppServer({
         sendJson(res, 400, { error: 'No run results available to sync yet.' });
         return;
       }
-      const syncOutcome = await syncResultsToGoogleSheet({
+      const syncOutcome = await googleSheetSyncer({
         spreadsheetId: state.sheet.spreadsheetId,
         sheetTitle: state.sheet.sheetTitle,
         headers: state.sheet.headers,

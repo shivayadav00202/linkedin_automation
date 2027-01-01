@@ -171,16 +171,188 @@ async function waitInterruptibly(totalMs, controls = {}) {
   return 'continue';
 }
 
-async function actionPause(config, controls = {}) {
-  const minMs = Math.max(0, Number(config.minActionDelayMs ?? DEFAULT_CONFIG.minActionDelayMs));
-  const maxMs = Math.max(minMs, Number(config.maxActionDelayMs ?? DEFAULT_CONFIG.maxActionDelayMs));
-  const delay = randomInt(minMs, maxMs);
+/**
+ * Resolve configurable inter-prospect and intra-workflow timing bounds cleanly.
+ * Applies moderate variable ranges and prevents negative or inverted min/max bounds.
+ * @param {Record<string, unknown>} userConfig
+ */
+export function resolveTimingConfig(userConfig = {}) {
+  const isDry = userConfig.dryRun !== false;
+  const rawMinDelay =
+    userConfig.minDelayMs !== undefined
+      ? Number(userConfig.minDelayMs)
+      : isDry
+        ? DEFAULT_CONFIG.dryRunMinDelayMs
+        : DEFAULT_CONFIG.minDelayMs;
+  const rawMaxDelay =
+    userConfig.maxDelayMs !== undefined
+      ? Number(userConfig.maxDelayMs)
+      : isDry
+        ? DEFAULT_CONFIG.dryRunMaxDelayMs
+        : DEFAULT_CONFIG.maxDelayMs;
+
+  const minDelayMs = Number.isFinite(rawMinDelay)
+    ? Math.max(0, rawMinDelay)
+    : DEFAULT_CONFIG.minDelayMs;
+  const maxDelayMs = Number.isFinite(rawMaxDelay)
+    ? Math.max(minDelayMs, rawMaxDelay)
+    : Math.max(minDelayMs, DEFAULT_CONFIG.maxDelayMs);
+
+  const rawMinAction = Number(userConfig.minActionDelayMs ?? DEFAULT_CONFIG.minActionDelayMs);
+  const rawMaxAction = Number(userConfig.maxActionDelayMs ?? DEFAULT_CONFIG.maxActionDelayMs);
+  const minActionDelayMs = Number.isFinite(rawMinAction)
+    ? Math.max(0, rawMinAction)
+    : DEFAULT_CONFIG.minActionDelayMs;
+  const maxActionDelayMs = Number.isFinite(rawMaxAction)
+    ? Math.max(minActionDelayMs, rawMaxAction)
+    : Math.max(minActionDelayMs, DEFAULT_CONFIG.maxActionDelayMs);
+
+  return { minDelayMs, maxDelayMs, minActionDelayMs, maxActionDelayMs };
+}
+
+/**
+ * Sample a moderate delay within `[minMs, maxMs]`, centered by default with
+ * occasional shorter pauses or slightly longer breathers (`mode`).
+ * Always stays strictly inside `[minMs, maxMs]`.
+ * @param {number} minMs
+ * @param {number} maxMs
+ * @param {{ mode?: 'moderate' | 'short' | 'longer', randomFn?: () => number }} [options]
+ */
+export function sampleVariedDelay(
+  minMs,
+  maxMs,
+  { mode = 'moderate', randomFn = Math.random } = {},
+) {
+  const low = Math.max(0, Math.round(Number(minMs) || 0));
+  const high = Math.max(low, Math.round(Number(maxMs) || low));
+  if (high === low) return low;
+
+  const span = high - low;
+  const pickInt = (a, b) => {
+    const start = Math.max(low, Math.round(a));
+    const end = Math.min(high, Math.max(start, Math.round(b)));
+    return Math.floor(randomFn() * (end - start + 1)) + start;
+  };
+
+  if (mode === 'short') {
+    return pickInt(low, low + span * 0.35);
+  }
+  if (mode === 'longer') {
+    return pickInt(low + span * 0.65, high);
+  }
+
+  // Default contextual distribution: ~15% shorter, ~70% moderate center, ~15% slightly longer
+  const roll = randomFn();
+  if (roll < 0.15) {
+    return pickInt(low, low + span * 0.3);
+  }
+  if (roll > 0.85) {
+    return pickInt(low + span * 0.7, high);
+  }
+  return pickInt(low + span * 0.25, low + span * 0.75);
+}
+
+const PASSIVE_REQUEST_STATUSES = new Set([
+  'Already Connected',
+  'Already Pending',
+  'Already Pending (No Note)',
+  'Skipped',
+  'Already Messaged',
+  'Needs Review',
+]);
+
+/**
+ * Choose a contextual delay between prospects inside the configured `[minDelayMs, maxDelayMs]` range.
+ * Uses shorter pauses after passive/skipped visits, moderate centered pauses normally,
+ * and occasional slightly longer cooldown breathers after repeated active requests.
+ */
+export function chooseBetweenProspectDelay(
+  userConfig = {},
+  lastResult = null,
+  activeSendCount = 0,
+  { randomFn = Math.random } = {},
+) {
+  const { minDelayMs, maxDelayMs } = resolveTimingConfig(userConfig);
+  const effectiveFn = typeof userConfig.randomFn === 'function' ? userConfig.randomFn : randomFn;
+  let mode = 'moderate';
+
+  if (lastResult && PASSIVE_REQUEST_STATUSES.has(lastResult.requestStatus)) {
+    mode = 'short';
+  } else if (activeSendCount > 0 && activeSendCount % 4 === 0) {
+    mode = 'longer';
+  }
+
+  const waitMs = sampleVariedDelay(minDelayMs, maxDelayMs, { mode, randomFn: effectiveFn });
+  return { waitMs, mode };
+}
+
+async function actionPause(config, controls = {}, { scale = 1, mode = 'moderate' } = {}) {
+  const { minActionDelayMs, maxActionDelayMs } = resolveTimingConfig(config);
+  const scaledMin = Math.max(0, Math.round(minActionDelayMs * scale));
+  const scaledMax = Math.max(scaledMin, Math.round(maxActionDelayMs * scale));
+  const randomFn = typeof config.randomFn === 'function' ? config.randomFn : Math.random;
+  let effectiveMode = mode;
+  if (mode === 'pre_submit') {
+    effectiveMode = randomFn() < 0.25 ? 'longer' : 'moderate';
+  }
+  const delay = sampleVariedDelay(scaledMin, scaledMax, { mode: effectiveMode, randomFn });
   if (delay <= 0) {
     if (controls.shouldStop?.()) return 'stop';
     if (controls.waitWhilePaused) return controls.waitWhilePaused();
     return 'continue';
   }
   return waitInterruptibly(delay, controls);
+}
+
+async function waitForActionableElement(locator, timeoutMs = 5_000) {
+  try {
+    await locator.waitFor({ state: 'visible', timeout: timeoutMs });
+    const handle = await locator.elementHandle({ timeout: Math.min(1_000, timeoutMs) }).catch(() => null);
+    if (!handle) return false;
+    try {
+      await locator.page().waitForFunction(
+        (el) => Boolean(el && el.isConnected && !el.disabled && el.getAttribute('aria-disabled') !== 'true'),
+        handle,
+        { timeout: timeoutMs },
+      );
+      return true;
+    } finally {
+      await handle.dispose().catch(() => {});
+    }
+  } catch {
+    return false;
+  }
+}
+
+async function waitUntilButtonEnabled(button, timeoutMs = 1_500) {
+  if (!button) return false;
+  const handle = await button.elementHandle({ timeout: Math.min(1_000, timeoutMs) }).catch(() => null);
+  if (!handle) {
+    return !(await button.isDisabled().catch(() => true));
+  }
+  try {
+    await button.page().waitForFunction(
+      (el) => Boolean(el && !el.disabled && el.getAttribute('aria-disabled') !== 'true'),
+      handle,
+      { timeout: timeoutMs },
+    );
+    return true;
+  } catch {
+    return !(await button.isDisabled().catch(() => true));
+  } finally {
+    await handle.dispose().catch(() => {});
+  }
+}
+
+async function waitForInviteDialogReady(dialog, timeoutMs = 5_000) {
+  await dialog.waitFor({ state: 'visible', timeout: timeoutMs });
+  await dialog
+    .locator('a, button, textarea, input[name="email"], [contenteditable="true"][role="textbox"]')
+    .filter({ hasText: /Add a note|Send without a note|Reactivate Premium|Try Premium|Start Premium|Send/i })
+    .or(dialog.locator('textarea, input[name="email"], [contenteditable="true"][role="textbox"]'))
+    .first()
+    .waitFor({ state: 'visible', timeout: timeoutMs })
+    .catch(() => {});
 }
 
 function getVisibleInviteDialog(page) {
@@ -201,7 +373,15 @@ function getVisibleInviteDialog(page) {
 }
 
 async function closeOpenDialog(page, customContainer = null) {
-  const container = customContainer || getVisibleInviteDialog(page);
+  const anyDismissibleModal = page
+    .locator('.artdeco-modal:visible, dialog[open], [role="dialog"]:not(.vjs-hidden):visible')
+    .filter({
+      has: page.locator(
+        'button[aria-label*="Dismiss" i], button[data-dialog-dismiss], button[aria-label*="Close" i]',
+      ),
+    })
+    .first();
+  const container = customContainer || getVisibleInviteDialog(page).or(anyDismissibleModal).first();
   const dismissBtn = container
     .locator(
       'button[aria-label*="Close your conversation" i], button[data-control-name="overlay.close_conversation_window"], button[aria-label*="Dismiss" i], button[aria-label*="Close" i]',
@@ -221,25 +401,156 @@ async function closeOpenDialog(page, customContainer = null) {
   await container.waitFor({ state: 'hidden', timeout: 1_000 }).catch(() => {});
 }
 
-async function fillComposerTextSafely(page, box, submitBtn, text) {
+async function fillComposerTextSafely(page, box, submitBtn, text, config = DEFAULT_CONFIG) {
   await box.click();
   await box.fill(text);
-  if (submitBtn && (await submitBtn.isDisabled().catch(() => false))) {
-    // Fallback for ProseMirror/TipTap/React editors; Shift+Enter avoids Enter-to-send on multiline DMs
-    await box.click();
-    await page.keyboard.press('Control+A').catch(() => {});
-    await page.keyboard.press('Backspace').catch(() => {});
-    const lines = String(text).split(/\r?\n/);
-    for (let idx = 0; idx < lines.length; idx += 1) {
-      if (idx > 0) {
-        await page.keyboard.press('Shift+Enter');
-      }
-      if (lines[idx]) {
-        await box.pressSequentially(lines[idx], { delay: 12 });
-      }
-    }
-    await page.waitForTimeout(200);
+  if (await waitUntilButtonEnabled(submitBtn, 500)) {
+    return;
   }
+  // Fallback for ProseMirror/TipTap/React editors; Shift+Enter avoids Enter-to-send on multiline DMs
+  const { maxActionDelayMs } = resolveTimingConfig(config);
+  const charDelay = maxActionDelayMs <= 40 ? 0 : randomInt(8, 18);
+  await box.click();
+  await page.keyboard.press('Control+A').catch(() => {});
+  await page.keyboard.press('Backspace').catch(() => {});
+  const lines = String(text).split(/\r?\n/);
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    if (idx > 0) {
+      await page.keyboard.press('Shift+Enter');
+    }
+    if (lines[idx]) {
+      await box.pressSequentially(lines[idx], { delay: charDelay });
+    }
+  }
+  await waitUntilButtonEnabled(submitBtn, 1_500);
+}
+
+async function waitForInviteCompletion(page, dialog, config = DEFAULT_CONFIG) {
+  if (dialog) {
+    await dialog.waitFor({ state: 'hidden', timeout: config.actionTimeoutMs }).catch(() => {});
+  }
+
+  const immediateIssue = await detectSecurityOrRestriction(page);
+  if (immediateIssue) {
+    return { postSendIssue: immediateIssue, pendingConfirmed: false, limitToastText: null };
+  }
+
+  const topCard = page.locator('main section').first();
+  const pendingLocator = topCard
+    .locator('[aria-label*="Pending" i], [aria-label*="Withdraw" i]')
+    .or(topCard.locator('button, a').filter({ hasText: /^\s*Pending\s*$/i }))
+    .first();
+  const toastLocator = page
+    .locator('[role="alert"], .artdeco-toast-item')
+    .filter({ hasText: /weekly invitation limit|reached.*limit|unable to send|couldn't send/i })
+    .first();
+  const securityTextLocator = page
+    .locator(
+      'text=/security verification|let\'s do a quick security check|captcha|verify you.{0,12}human|account (has been |is )?restricted|temporarily restricted/i',
+    )
+    .first();
+
+  await pendingLocator
+    .or(toastLocator)
+    .or(securityTextLocator)
+    .first()
+    .waitFor({ state: 'visible', timeout: Math.min(3_000, config.actionTimeoutMs || 3_000) })
+    .catch(() => {});
+
+  const postSendIssue = await detectSecurityOrRestriction(page);
+  if (postSendIssue) {
+    return { postSendIssue, pendingConfirmed: false, limitToastText: null };
+  }
+
+  if (await toastLocator.isVisible().catch(() => false)) {
+    const toastText = (await toastLocator.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+    return {
+      postSendIssue: null,
+      pendingConfirmed: false,
+      limitToastText: toastText || 'LinkedIn invitation limit/error toast detected',
+    };
+  }
+
+  const pendingConfirmed = await pendingLocator.isVisible().catch(() => false);
+  return { postSendIssue: null, pendingConfirmed, limitToastText: null };
+}
+
+async function waitForMessageCompletion(
+  page,
+  msgContainer,
+  composerBox,
+  targetNormalized,
+  config = DEFAULT_CONFIG,
+) {
+  const toastLocator = page
+    .locator('[role="alert"], .artdeco-toast-item')
+    .filter({ hasText: /messaging limit|unable to send|reached.*limit|couldn't send/i })
+    .first();
+
+  const timeoutMs = Math.min(3_000, config.actionTimeoutMs || 3_000);
+  const outcomeKind = await page
+    .waitForFunction(
+      ({ targetText, containerSel, msgSel, alertSel }) => {
+        const bodyText = document.body?.innerText || '';
+        if (
+          /security verification|quick security check|captcha|verify you.{0,12}human|account (has been |is )?restricted|temporarily restricted|messaging limit|reached.*messag(ing|e) limit/i.test(
+            bodyText,
+          )
+        ) {
+          return 'security_or_limit';
+        }
+        for (const alertEl of document.querySelectorAll(alertSel)) {
+          if (alertEl.offsetParent !== null || alertEl.getClientRects().length > 0) {
+            return 'alert';
+          }
+        }
+        const containers = Array.from(document.querySelectorAll(containerSel));
+        const active = containers[containers.length - 1];
+        if (!active) return false;
+        const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+        for (const msgEl of active.querySelectorAll(msgSel)) {
+          if (norm(msgEl.innerText || msgEl.textContent) === targetText) {
+            return 'confirmed_in_thread';
+          }
+        }
+        const box = active.querySelector(
+          '.msg-form__contenteditable, [contenteditable="true"][role="textbox"], textarea[name="message"], textarea',
+        );
+        if (box) {
+          const val = norm(box.value !== undefined ? box.value : box.textContent);
+          if (val === '') return 'composer_cleared';
+        }
+        return false;
+      },
+      {
+        targetText: targetNormalized,
+        containerSel: '.msg-overlay-conversation-bubble, [role="dialog"], dialog[open], main',
+        msgSel:
+          '.msg-s-event-listitem__body, .msg-s-message-group__messages p, [data-test-id="message-text"], [data-message-body]',
+        alertSel: '[role="alert"], .artdeco-toast-item',
+      },
+      { timeout: timeoutMs },
+    )
+    .then((handle) => handle.jsonValue())
+    .catch(() => null);
+
+  const postDmSecurity = await detectSecurityOrRestriction(page);
+  if (postDmSecurity) {
+    return { postDmSecurity, limitToastText: null, confirmedInThread: false };
+  }
+  if (await toastLocator.isVisible().catch(() => false)) {
+    const toastText = (await toastLocator.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+    return {
+      postDmSecurity: null,
+      limitToastText: toastText || 'LinkedIn messaging limit/warning detected',
+      confirmedInThread: false,
+    };
+  }
+  return {
+    postDmSecurity: null,
+    limitToastText: null,
+    confirmedInThread: outcomeKind === 'confirmed_in_thread',
+  };
 }
 
 async function isProfileUnavailable(page) {
@@ -251,7 +562,8 @@ async function isProfileUnavailable(page) {
     .catch(() => false);
 }
 
-async function detectProfileAction(page, config = DEFAULT_CONFIG) {
+async function detectProfileAction(page, config = DEFAULT_CONFIG, controls = {}) {
+  await page.waitForLoadState('load', { timeout: 2_000 }).catch(() => {});
   await page.locator('main, h1').first().waitFor({ state: 'visible', timeout: 10_000 }).catch(() => {});
   if (await isProfileUnavailable(page)) {
     return { state: 'UNAVAILABLE' };
@@ -266,7 +578,7 @@ async function detectProfileAction(page, config = DEFAULT_CONFIG) {
   if (!hasTopCard || (await isProfileUnavailable(page))) {
     return (await isProfileUnavailable(page)) ? { state: 'UNAVAILABLE' } : { state: 'UNKNOWN' };
   }
-  // Wait briefly for SPA action controls (More / Connect / Message / Follow / Pending / 1st) to hydrate
+  // Event-based wait for top-card interactive action controls to render before inspecting state
   await topCard
     .locator(
       'a[aria-label*="to connect" i], button[aria-label*="to connect" i], button:has-text("Connect"), a:has-text("Connect"), button:has-text("More"), button[aria-label^="Follow " i], button:has-text("Pending"), a:has-text("Pending"), button:has-text("Message"), a:has-text("Message"), span:has-text("1st"), [aria-label*="1st degree" i]',
@@ -274,8 +586,6 @@ async function detectProfileAction(page, config = DEFAULT_CONFIG) {
     .first()
     .waitFor({ state: 'visible', timeout: 5_000 })
     .catch(() => {});
-  const settleMs = Math.max(150, Math.min(1200, Number(config.minActionDelayMs ?? 800)));
-  await page.waitForTimeout(settleMs);
 
   const pendingBtn = topCard
     .locator('[aria-label*="Pending" i], [aria-label*="Withdraw" i]')
@@ -290,6 +600,7 @@ async function detectProfileAction(page, config = DEFAULT_CONFIG) {
     .or(topCard.locator('a, button').filter({ hasText: /^\s*Connect\s*$/i }))
     .first();
   if (await directConnectBtn.isVisible().catch(() => false)) {
+    await waitForActionableElement(directConnectBtn, 2_000);
     return { state: 'CONNECT_DIRECT', connectLocator: directConnectBtn };
   }
 
@@ -299,10 +610,19 @@ async function detectProfileAction(page, config = DEFAULT_CONFIG) {
     .or(topCard.locator('button, a').filter({ hasText: /^\s*More\s*$/i }))
     .first();
   if (await moreBtn.isVisible().catch(() => false)) {
+    await waitForActionableElement(moreBtn, 2_000);
+    if ((await actionPause(config, controls, { scale: 0.6, mode: 'short' })) === 'stop') {
+      return { state: 'STOPPED' };
+    }
     await moreBtn.evaluate((el) => el.scrollIntoView({ block: 'center', inline: 'nearest' })).catch(() => {});
     await moreBtn.click();
     const menu = page.locator('[role="menu"]:visible, .artdeco-dropdown__content-inner:visible').first();
     await menu.waitFor({ state: 'visible', timeout: 5_000 }).catch(() => {});
+    await menu
+      .locator('[role="menuitem"], a, button, div[role="button"]')
+      .first()
+      .waitFor({ state: 'visible', timeout: 3_000 })
+      .catch(() => {});
 
     const menuConnect = menu
       .locator('[aria-label*="to connect" i]')
@@ -318,6 +638,7 @@ async function detectProfileAction(page, config = DEFAULT_CONFIG) {
       .first();
     if (await menuPending.isVisible().catch(() => false)) {
       await page.keyboard.press('Escape').catch(() => {});
+      await menu.waitFor({ state: 'hidden', timeout: 1_500 }).catch(() => {});
       return { state: 'PENDING' };
     }
 
@@ -327,10 +648,12 @@ async function detectProfileAction(page, config = DEFAULT_CONFIG) {
       .first();
     if (await removeConn.isVisible().catch(() => false)) {
       await page.keyboard.press('Escape').catch(() => {});
+      await menu.waitFor({ state: 'hidden', timeout: 1_500 }).catch(() => {});
       return { state: 'ACCEPTED' };
     }
 
     await page.keyboard.press('Escape').catch(() => {});
+    await menu.waitFor({ state: 'hidden', timeout: 1_500 }).catch(() => {});
   }
 
   const isFirstDegree = await topCard
@@ -444,7 +767,7 @@ async function completeSendWithoutNoteInvite(
     };
   }
 
-  if ((await actionPause(config, controls)) === 'stop') {
+  if ((await actionPause(config, controls, { mode: 'pre_submit' })) === 'stop') {
     await closeOpenDialog(page);
     return {
       newStatus: row.previousStatus,
@@ -454,13 +777,14 @@ async function completeSendWithoutNoteInvite(
     };
   }
 
+  await waitForActionableElement(sendWithoutNoteBtn, 2_000);
   await sendWithoutNoteBtn.click();
-  await getVisibleInviteDialog(page)
-    .waitFor({ state: 'hidden', timeout: config.actionTimeoutMs })
-    .catch(() => {});
-  await page.waitForTimeout(800);
+  const { postSendIssue, limitToastText, pendingConfirmed } = await waitForInviteCompletion(
+    page,
+    getVisibleInviteDialog(page),
+    config,
+  );
 
-  const postSendIssue = await detectSecurityOrRestriction(page);
   if (postSendIssue) {
     await fs.mkdir(screenshotDir, { recursive: true });
     const reviewShot = path.join(screenshotDir, `row-${row.rowNumber}-manual-review.png`);
@@ -475,29 +799,14 @@ async function completeSendWithoutNoteInvite(
     };
   }
 
-  const limitToast = page
-    .locator('[role="alert"], .artdeco-toast-item')
-    .filter({ hasText: /weekly invitation limit|reached.*limit|unable to send|couldn't send/i })
-    .first();
-  if (await limitToast.isVisible().catch(() => false)) {
-    const toastText = (await limitToast.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+  if (limitToastText) {
     return {
       newStatus: row.previousStatus,
       requestStatus: row.previousRequestStatus || 'Not Sent',
-      haltReason: toastText || 'LinkedIn invitation limit/error toast detected',
-      note: `Halted: ${toastText || 'No-note invitation rejected by LinkedIn'}`,
+      haltReason: limitToastText,
+      note: `Halted: ${limitToastText}`,
     };
   }
-
-  const pendingConfirmed = await page
-    .locator('main section')
-    .first()
-    .locator('[aria-label*="Pending" i], [aria-label*="Withdraw" i]')
-    .or(page.locator('main section').first().locator('button, a').filter({ hasText: /^\s*Pending\s*$/i }))
-    .first()
-    .waitFor({ state: 'visible', timeout: 3_000 })
-    .then(() => true)
-    .catch(() => false);
 
   return {
     newStatus: STATUS.PENDING_NO_NOTE,
@@ -556,7 +865,7 @@ async function handleSendWithoutNoteFallback(
     await refreshed.connectLocator.click();
 
     dialog = getVisibleInviteDialog(page);
-    await dialog.waitFor({ state: 'visible', timeout: config.actionTimeoutMs }).catch(() => {});
+    await waitForInviteDialogReady(dialog, config.actionTimeoutMs).catch(() => {});
     noNoteBtn = findNoNoteBtn(dialog);
   }
 
@@ -596,7 +905,8 @@ async function handleConnectionFlow(
     };
   }
 
-  if ((await actionPause(config, controls)) === 'stop') {
+  const pauseMode = detected.state === 'CONNECT_IN_MORE' ? 'short' : 'moderate';
+  if ((await actionPause(config, controls, { scale: detected.state === 'CONNECT_IN_MORE' ? 0.6 : 1, mode: pauseMode })) === 'stop') {
     return {
       newStatus: row.previousStatus,
       requestStatus: 'Not Sent',
@@ -605,23 +915,30 @@ async function handleConnectionFlow(
     };
   }
 
+  await waitForActionableElement(detected.connectLocator, 2_000);
   await detected.connectLocator.evaluate((el) => {
     el.scrollIntoView({ block: 'center', inline: 'nearest' });
   }).catch(() => {});
   await detected.connectLocator.click();
 
   const dialog = getVisibleInviteDialog(page);
-  const openedFirstTry = await dialog
-    .waitFor({ state: 'visible', timeout: 5_000 })
+  const openedFirstTry = await waitForInviteDialogReady(dialog, 5_000)
     .then(() => true)
     .catch(() => false);
 
   if (!openedFirstTry) {
-    // LinkedIn SPA handlers sometimes hydrate slightly after the button paints; retry only if modal didn't open
-    await page.waitForTimeout(800);
+    // LinkedIn SPA handlers sometimes hydrate slightly after the button paints; retry after short variable pause
+    if ((await actionPause(config, controls, { scale: 0.75, mode: 'short' })) === 'stop') {
+      return {
+        newStatus: row.previousStatus,
+        requestStatus: 'Not Sent',
+        haltReason: 'Stopped by user',
+        note: 'Stopped while waiting for invite modal',
+      };
+    }
     if (!(await dialog.isVisible().catch(() => false))) {
       if (detected.state === 'CONNECT_IN_MORE' && detected.moreBtnLocator) {
-        if (await detected.moreBtnLocator.isVisible().catch(() => false)) {
+        if (await waitForActionableElement(detected.moreBtnLocator, 2_000)) {
           await detected.moreBtnLocator.click().catch(() => {});
           const menu = page.locator('[role="menu"]:visible, .artdeco-dropdown__content-inner:visible').first();
           await menu.waitFor({ state: 'visible', timeout: 3_000 }).catch(() => {});
@@ -629,17 +946,17 @@ async function handleConnectionFlow(
             .locator('[aria-label*="to connect" i]')
             .or(menu.locator('[role="menuitem"], a, button, div[role="button"]').filter({ hasText: /^\s*Connect\s*$/i }))
             .first();
-          if (await retryConnect.isVisible().catch(() => false)) {
+          if (await waitForActionableElement(retryConnect, 2_000)) {
             await retryConnect.click();
           }
         }
-      } else if (await detected.connectLocator.isVisible().catch(() => false)) {
+      } else if (await waitForActionableElement(detected.connectLocator, 2_000)) {
         await detected.connectLocator.evaluate((el) => {
           el.scrollIntoView({ block: 'center', inline: 'nearest' });
         }).catch(() => {});
         await detected.connectLocator.click();
       }
-      await dialog.waitFor({ state: 'visible', timeout: config.actionTimeoutMs }).catch(() => {});
+      await waitForInviteDialogReady(dialog, config.actionTimeoutMs).catch(() => {});
       if (!(await dialog.isVisible().catch(() => false))) {
         const instantPending = await page
           .locator('main section')
@@ -669,14 +986,6 @@ async function handleConnectionFlow(
       }
     }
   }
-  // Wait for modal body controls to hydrate inside <dialog>
-  await dialog
-    .locator('a, button, textarea, input[name="email"]')
-    .filter({ hasText: /Add a note|Send without a note|Reactivate Premium|Send/i })
-    .or(dialog.locator('textarea, input[name="email"]'))
-    .first()
-    .waitFor({ state: 'visible', timeout: 5_000 })
-    .catch(() => {});
 
   // Email-gated or "How do you know..." invitations
   const emailGate = dialog
@@ -703,7 +1012,7 @@ async function handleConnectionFlow(
   }
 
   const blockingLimitLocator =
-    'text=/0 personalized invitations remaining|no personalized invitations remaining|reached your monthly limit|out of personalized invitations|used all your monthly custom invites|send unlimited personalized invites with premium|reactivate premium|start.*premium|try.*premium|upgrade.*premium|personalized (invites|invitations|notes) left|personalized note limit/i';
+    'text=/0 personalized invitations remaining|no personalized invitations remaining|reached your monthly limit|out of personalized invitations|used all your monthly custom invites|send unlimited personalized invites with premium|reactivate.{0,25}premium|start.{0,25}premium|try.{0,25}premium|upgrade.{0,25}premium|personalized (invites|invitations|notes) left|personalized note limit/i';
 
   // Only halt on monthly limit if no note textarea is present
   const noteSelector =
@@ -810,7 +1119,14 @@ async function handleConnectionFlow(
       );
     }
 
-    if ((await actionPause(config, controls)) === 'stop') {
+    const { maxActionDelayMs } = resolveTimingConfig(config);
+    await waitForActionableElement(addNoteBtn, 2_000);
+    if (
+      (await actionPause(config, controls, {
+        scale: maxActionDelayMs >= 500 ? 1.15 : 1,
+        mode: maxActionDelayMs >= 500 ? 'longer' : 'moderate',
+      })) === 'stop'
+    ) {
       await closeOpenDialog(page);
       return {
         newStatus: row.previousStatus,
@@ -822,20 +1138,82 @@ async function handleConnectionFlow(
 
     await addNoteBtn.click();
 
-    await page
-      .locator(blockingLimitLocator)
-      .or(dialog.locator(noteSelector))
-      .or(page.locator('.artdeco-modal:visible, dialog[open], [role="dialog"]:visible').locator(noteSelector))
-      .first()
-      .waitFor({ state: 'visible', timeout: 8_000 })
-      .catch(() => {});
+    const noteLoadTimeoutMs =
+      (config.actionTimeoutMs || DEFAULT_CONFIG.actionTimeoutMs) >= 2_000
+        ? Math.max(15_000, config.actionTimeoutMs || DEFAULT_CONFIG.actionTimeoutMs)
+        : config.actionTimeoutMs || 500;
 
-    const activeDialog = getVisibleInviteDialog(page);
+    const waitNoteOrLimit = async () => {
+      const anyModal = page.locator(
+        '.artdeco-modal:visible, dialog[open], [role="dialog"]:not(.vjs-hidden):visible',
+      );
+      await dialog
+        .locator(noteSelector)
+        .or(anyModal.locator(noteSelector))
+        .or(dialog.locator(blockingLimitLocator))
+        .or(anyModal.locator(blockingLimitLocator))
+        .first()
+        .waitFor({ state: 'visible', timeout: noteLoadTimeoutMs })
+        .catch(() => {});
+    };
+
+    await waitNoteOrLimit();
+
+    let activeDialog = getVisibleInviteDialog(page);
     noteBox = activeDialog.locator(noteSelector).first();
-    const limitAfterClick = activeDialog
+    let limitAfterClick = activeDialog
       .locator(blockingLimitLocator)
       .or(page.locator('.artdeco-modal:visible, dialog[open], [role="dialog"]:visible').locator(blockingLimitLocator))
       .first();
+
+    // Recover once cleanly if LinkedIn's modal left a loading spinner after clicking "Add a note"
+    if (
+      (config.actionTimeoutMs || DEFAULT_CONFIG.actionTimeoutMs) >= 2_000 &&
+      !(await noteBox.isVisible().catch(() => false)) &&
+      !(await limitAfterClick.isVisible().catch(() => false))
+    ) {
+      await closeOpenDialog(page);
+      if ((await actionPause(config, controls, { mode: 'moderate' })) === 'stop') {
+        return {
+          newStatus: row.previousStatus,
+          requestStatus: 'Not Sent',
+          haltReason: 'Stopped by user',
+          note: 'Stopped while recovering stalled invite modal',
+        };
+      }
+      const retryDetected = await detectProfileAction(page, config, controls);
+      if (retryDetected.state === 'CONNECT_DIRECT' || retryDetected.state === 'CONNECT_IN_MORE') {
+        await waitForActionableElement(retryDetected.connectLocator, 2_000);
+        await retryDetected.connectLocator.click();
+        const retryDlg = getVisibleInviteDialog(page);
+        await waitForInviteDialogReady(retryDlg, config.actionTimeoutMs).catch(() => {});
+        const retryAddNote = retryDlg
+          .locator('a, button, div[role="button"]')
+          .filter({ hasText: /^\s*Add a note\s*$/i })
+          .first();
+        if (await waitForActionableElement(retryAddNote, 2_000)) {
+          if (
+            (await actionPause(config, controls, { scale: 1.25, mode: 'longer' })) === 'stop'
+          ) {
+            await closeOpenDialog(page);
+            return {
+              newStatus: row.previousStatus,
+              requestStatus: 'Not Sent',
+              haltReason: 'Stopped by user',
+              note: 'Stopped while retrying Add a note',
+            };
+          }
+          await retryAddNote.click();
+          await waitNoteOrLimit();
+          activeDialog = getVisibleInviteDialog(page);
+          noteBox = activeDialog.locator(noteSelector).first();
+          limitAfterClick = activeDialog
+            .locator(blockingLimitLocator)
+            .or(page.locator('.artdeco-modal:visible, dialog[open], [role="dialog"]:visible').locator(blockingLimitLocator))
+            .first();
+        }
+      }
+    }
 
     if (
       !(await noteBox.isVisible().catch(() => false)) &&
@@ -853,17 +1231,19 @@ async function handleConnectionFlow(
     }
   }
 
-  if (!(await noteBox.isVisible().catch(() => false))) {
+  if (!(await noteBox.isVisible().catch(() => false)) || !(await noteBox.isEditable().catch(() => true))) {
+    let errorShotPath = null;
     if (config.dryRun) {
       await fs.mkdir(screenshotDir, { recursive: true });
-      const shotPath = path.join(screenshotDir, `row-${row.rowNumber}-no-textarea.png`);
-      await page.screenshot({ path: shotPath });
+      errorShotPath = path.join(screenshotDir, `row-${row.rowNumber}-no-textarea.png`);
+      await page.screenshot({ path: errorShotPath });
     }
     await closeOpenDialog(page);
     return {
       newStatus: STATUS.FAILED,
       requestStatus: STATUS.FAILED,
       isError: true,
+      screenshotPath: errorShotPath,
       note: 'Error: Note textarea did not appear after clicking "Add a note"',
     };
   }
@@ -873,8 +1253,8 @@ async function handleConnectionFlow(
     .locator('button, a, div[role="button"]')
     .filter({ hasText: /^\s*Send(\s+invitation)?\s*$/i })
     .first();
-  await fillComposerTextSafely(page, noteBox, sendBtnCheck, row.personalizedMessage);
-  if ((await actionPause(config, controls)) === 'stop') {
+  await fillComposerTextSafely(page, noteBox, sendBtnCheck, row.personalizedMessage, config);
+  if ((await actionPause(config, controls, { mode: 'pre_submit' })) === 'stop') {
     await closeOpenDialog(page);
     return {
       newStatus: row.previousStatus,
@@ -896,6 +1276,7 @@ async function handleConnectionFlow(
     await page.screenshot({ path: shotPath });
   }
 
+  let waitedAfterApproval = false;
   if (config.requireApproval && typeof controls.onApprovalRequired === 'function') {
     controls.onProgress?.({
       type: 'approval_required',
@@ -920,6 +1301,7 @@ async function handleConnectionFlow(
       dryRun: Boolean(config.dryRun),
       screenshotPath: shotPath,
     });
+    waitedAfterApproval = true;
     if (decision === 'skip') {
       await closeOpenDialog(page);
       return {
@@ -965,7 +1347,7 @@ async function handleConnectionFlow(
     };
   }
 
-  if ((await actionPause(config, controls)) === 'stop') {
+  if (waitedAfterApproval && (await actionPause(config, controls, { scale: 0.6, mode: 'short' })) === 'stop') {
     await closeOpenDialog(page);
     return {
       newStatus: row.previousStatus,
@@ -976,10 +1358,12 @@ async function handleConnectionFlow(
   }
 
   await sendBtn.click();
-  await activeDlg.waitFor({ state: 'hidden', timeout: config.actionTimeoutMs }).catch(() => {});
-  await page.waitForTimeout(800);
+  const { postSendIssue, limitToastText, pendingConfirmed } = await waitForInviteCompletion(
+    page,
+    activeDlg,
+    config,
+  );
 
-  const postSendIssue = await detectSecurityOrRestriction(page);
   if (postSendIssue) {
     await fs.mkdir(screenshotDir, { recursive: true });
     const reviewShot = path.join(screenshotDir, `row-${row.rowNumber}-manual-review.png`);
@@ -995,30 +1379,14 @@ async function handleConnectionFlow(
   }
 
   // Check for LinkedIn toast errors (e.g., weekly invitation limit reached)
-  const limitToast = page
-    .locator('[role="alert"], .artdeco-toast-item')
-    .filter({ hasText: /weekly invitation limit|reached.*limit|unable to send|couldn't send/i })
-    .first();
-  if (await limitToast.isVisible().catch(() => false)) {
-    const toastText = (await limitToast.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+  if (limitToastText) {
     return {
       newStatus: row.previousStatus,
       requestStatus: row.previousRequestStatus || 'Not Sent',
-      haltReason: toastText || 'LinkedIn invitation limit/error toast detected',
-      note: `Halted: ${toastText || 'Invitation rejected by LinkedIn'}`,
+      haltReason: limitToastText,
+      note: `Halted: ${limitToastText}`,
     };
   }
-
-  // Confirm top card reflects Pending (best effort, non-blocking if LinkedIn delays re-render)
-  const pendingConfirmed = await page
-    .locator('main section')
-    .first()
-    .locator('[aria-label*="Pending" i], [aria-label*="Withdraw" i]')
-    .or(page.locator('main section').first().locator('button, a').filter({ hasText: /^\s*Pending\s*$/i }))
-    .first()
-    .waitFor({ state: 'visible', timeout: 3_000 })
-    .then(() => true)
-    .catch(() => false);
 
   return {
     newStatus: STATUS.PENDING,
@@ -1071,7 +1439,7 @@ async function handleAcceptedFollowUpMessage(
     .or(topCard.locator('button, a, div[role="button"]').filter({ hasText: /^\s*Message\s*$/i }))
     .first();
 
-  if (!(await messageBtn.isVisible().catch(() => false))) {
+  if (!(await waitForActionableElement(messageBtn, 2_000))) {
     return {
       newStatus: STATUS.ACCEPTED_FOLLOW_UP_NEEDED,
       requestStatus: row.previousRequestStatus || 'Sent (No Note)',
@@ -1110,7 +1478,7 @@ async function handleAcceptedFollowUpMessage(
     .first();
   await composerBox.waitFor({ state: 'visible', timeout: 5_000 }).catch(() => {});
 
-  if (!(await composerBox.isVisible().catch(() => false))) {
+  if (!(await composerBox.isVisible().catch(() => false)) || !(await composerBox.isEditable().catch(() => true))) {
     await closeOpenDialog(page, msgContainer);
     return {
       newStatus: STATUS.ACCEPTED_FOLLOW_UP_NEEDED,
@@ -1121,11 +1489,11 @@ async function handleAcceptedFollowUpMessage(
     };
   }
 
-  // Wait briefly for existing thread messages to hydrate before duplicate-DM inspection
+  // Wait for message list container (if rendered) rather than blocking on a fixed timer
   await msgContainer
-    .locator('.msg-s-event-listitem__body, .msg-s-message-group__messages p, [data-test-id="message-text"], [data-message-body]')
+    .locator('.msg-s-message-list, .thread, [data-test-id="message-list"]')
     .first()
-    .waitFor({ state: 'visible', timeout: 400 })
+    .waitFor({ state: 'visible', timeout: 300 })
     .catch(() => {});
 
   // Prevent duplicate DM if the exact personalized message already appears in this thread
@@ -1155,8 +1523,8 @@ async function handleAcceptedFollowUpMessage(
     .filter({ hasText: /^\s*Send\s*$/i })
     .first();
 
-  await fillComposerTextSafely(page, composerBox, sendMsgBtn, row.personalizedMessage);
-  if ((await actionPause(config, controls)) === 'stop') {
+  await fillComposerTextSafely(page, composerBox, sendMsgBtn, row.personalizedMessage, config);
+  if ((await actionPause(config, controls, { mode: 'pre_submit' })) === 'stop') {
     await closeOpenDialog(page, msgContainer);
     return {
       newStatus: STATUS.ACCEPTED_FOLLOW_UP_NEEDED,
@@ -1178,6 +1546,7 @@ async function handleAcceptedFollowUpMessage(
     await page.screenshot({ path: shotPath });
   }
 
+  let waitedAfterDmApproval = false;
   if (config.requireApproval && typeof controls.onApprovalRequired === 'function') {
     const proposal = {
       rowNumber: row.rowNumber,
@@ -1193,6 +1562,7 @@ async function handleAcceptedFollowUpMessage(
     };
     controls.onProgress?.({ type: 'approval_required', ...proposal });
     const decision = await controls.onApprovalRequired(proposal);
+    waitedAfterDmApproval = true;
     if (decision === 'skip') {
       await closeOpenDialog(page, msgContainer);
       return {
@@ -1241,7 +1611,7 @@ async function handleAcceptedFollowUpMessage(
     };
   }
 
-  if ((await actionPause(config, controls)) === 'stop') {
+  if (waitedAfterDmApproval && (await actionPause(config, controls, { scale: 0.6, mode: 'short' })) === 'stop') {
     await closeOpenDialog(page, msgContainer);
     return {
       newStatus: STATUS.ACCEPTED_FOLLOW_UP_NEEDED,
@@ -1254,9 +1624,14 @@ async function handleAcceptedFollowUpMessage(
   }
 
   await sendMsgBtn.click();
-  await page.waitForTimeout(800);
+  const { postDmSecurity, limitToastText } = await waitForMessageCompletion(
+    page,
+    msgContainer,
+    composerBox,
+    targetNormalized,
+    config,
+  );
 
-  const postDmSecurity = await detectSecurityOrRestriction(page);
   if (postDmSecurity) {
     await fs.mkdir(screenshotDir, { recursive: true });
     const reviewShot = path.join(screenshotDir, `row-${row.rowNumber}-dm-manual-review.png`);
@@ -1273,15 +1648,10 @@ async function handleAcceptedFollowUpMessage(
     };
   }
 
-  const msgLimitToast = page
-    .locator('[role="alert"], .artdeco-toast-item')
-    .filter({ hasText: /messaging limit|unable to send|reached.*limit|couldn't send/i })
-    .first();
-  if (await msgLimitToast.isVisible().catch(() => false)) {
-    const toastText = (await msgLimitToast.innerText().catch(() => '')).replace(/\s+/g, ' ').trim();
+  if (limitToastText) {
     const issue = {
       kind: 'restriction',
-      reason: toastText || 'LinkedIn messaging limit/warning detected',
+      reason: limitToastText,
     };
     await fs.mkdir(screenshotDir, { recursive: true });
     const reviewShot = path.join(screenshotDir, `row-${row.rowNumber}-dm-limit-review.png`);
@@ -1297,6 +1667,8 @@ async function handleAcceptedFollowUpMessage(
       note: `Paused: ${issue.reason}`,
     };
   }
+
+  await closeOpenDialog(page, msgContainer);
 
   return {
     newStatus: STATUS.MESSAGE_SENT,
@@ -1385,14 +1757,14 @@ export async function runInteractiveAuth(userConfig = {}) {
     while (!closedByUser) {
       await page.waitForURL(/linkedin\.com\/feed/i, { timeout: 300_000 }).catch(() => {});
       if (closedByUser) break;
+      await page.waitForLoadState('domcontentloaded', { timeout: 2_000 }).catch(() => {});
       await refreshCookieFlag();
-      if (sawLoginPage && signedIn) {
-        await sleep(1500);
+      if (signedIn && (!switchAccount || sawLoginPage)) {
         await writeSessionMeta(profileDir, true);
         await context.close().catch(() => {});
         break;
       }
-      await sleep(500);
+      await sleep(200);
     }
   })();
 
@@ -1463,7 +1835,8 @@ export function summarizeRunResults(results = []) {
  * manual approval, security review pause, and duplicate-prevention safeguards.
  */
 export async function runOutreachBatch(rawRows, userConfig = {}) {
-  const config = { ...DEFAULT_CONFIG, ...userConfig };
+  const timing = resolveTimingConfig(userConfig);
+  const config = { ...DEFAULT_CONFIG, ...userConfig, ...timing };
   const onProgress = typeof config.onProgress === 'function' ? config.onProgress : () => {};
   const onRowProcessed = typeof config.onRowProcessed === 'function' ? config.onRowProcessed : null;
   const shouldStop = typeof config.shouldStop === 'function' ? config.shouldStop : () => false;
@@ -1506,9 +1879,14 @@ export async function runOutreachBatch(rawRows, userConfig = {}) {
     if (notifySheet && writeBackEnabled) {
       try {
         const syncOutcome = await onRowProcessed(item);
-        if (syncOutcome && typeof syncOutcome === 'object') {
+        if (
+          syncOutcome &&
+          typeof syncOutcome === 'object' &&
+          !syncOutcome.skippedWriteBack &&
+          (syncOutcome.updatedCells ?? 0) > 0
+        ) {
           item.sheetSynced = true;
-          item.syncedCells = syncOutcome.updatedCells ?? 0;
+          item.syncedCells = syncOutcome.updatedCells;
         }
       } catch (syncErr) {
         item.sheetSynced = false;
@@ -1626,6 +2004,7 @@ export async function runOutreachBatch(rawRows, userConfig = {}) {
   let haltedReason = null;
   let manualReviewRequired = false;
   let visitedCount = 0;
+  let activeOutreachCount = 0;
   const quotaState = { exhausted: false };
 
   const handleDetectedSecurityPause = async (issue, row = null) => {
@@ -1667,7 +2046,21 @@ export async function runOutreachBatch(rawRows, userConfig = {}) {
       await sleep(50);
       const recheck = await detectSecurityOrRestriction(page);
       if (!recheck) {
-        onProgress({ type: 'resumed', reason: 'Manual security review cleared' });
+        let hasSessionCookie = false;
+        try {
+          const cookies = await context.cookies('https://www.linkedin.com');
+          hasSessionCookie = cookies.some((c) => c.name === 'li_at' && c.value);
+          if (hasSessionCookie) {
+            await writeSessionMeta(profileDir, true);
+          }
+        } catch {
+          // Non-fatal cookie refresh
+        }
+        onProgress({
+          type: 'resumed',
+          reason: 'Manual security review cleared',
+          ...(hasSessionCookie ? { signedIn: true } : {}),
+        });
         return { action: 'resumed', screenshotPath: reviewShot };
       }
       currentIssue = recheck;
@@ -1772,12 +2165,11 @@ export async function runOutreachBatch(rawRows, userConfig = {}) {
           }
         }
 
-        if ((await actionPause(config, controls)) === 'stop') {
+        const detected = await detectProfileAction(page, config, controls);
+        if (detected.state === 'STOPPED') {
           haltedReason = 'Stopped by user';
           break;
         }
-
-        const detected = await detectProfileAction(page, config);
         if (row.actionType === 'follow_up_message') {
           let outcome = await handleAcceptedFollowUpMessage(
             page,
@@ -1959,9 +2351,22 @@ export async function runOutreachBatch(rawRows, userConfig = {}) {
       });
 
       if (i < batch.length - 1 && !shouldStop() && !haltedReason && !page.isClosed()) {
-        const waitMs = randomInt(config.minDelayMs, config.maxDelayMs);
-        console.log(`Waiting ${Math.round(waitMs / 1000)}s before next profile...`);
-        onProgress({ type: 'waiting', waitMs, nextRowNumber: batch[i + 1].rowNumber });
+        const latestOutcome = results[results.length - 1];
+        if (
+          latestOutcome &&
+          !latestOutcome.skippedBeforeVisit &&
+          !PASSIVE_REQUEST_STATUSES.has(latestOutcome.requestStatus) &&
+          !String(latestOutcome.requestStatus || '').startsWith('Dry Run -')
+        ) {
+          activeOutreachCount += 1;
+        }
+        const { waitMs, mode } = chooseBetweenProspectDelay(
+          config,
+          latestOutcome,
+          activeOutreachCount,
+        );
+        console.log(`Waiting ${Math.round(waitMs / 1000)}s (${mode}) before next profile...`);
+        onProgress({ type: 'waiting', waitMs, mode, nextRowNumber: batch[i + 1].rowNumber });
         const waitResult = await waitInterruptibly(waitMs, controls);
         if (waitResult === 'stop') {
           haltedReason = 'Stopped by user';

@@ -1,18 +1,19 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
-import { DEFAULT_CONFIG } from '../src/config.js';
 import { createAppServer } from '../src/server.js';
 import { buildSampleProspectWorkbook } from './fixtures/sample-workbook.js';
 
 test('HTTP API server handles status, CSV import, validation errors, screenshot security, and 0-eligible dry runs', async () => {
-  const server = createAppServer({ port: 0 });
+  const tmpRunsDir = await fs.mkdtemp(path.join(os.tmpdir(), 'li-server-test-'));
+  const server = createAppServer({ port: 0, runsDir: tmpRunsDir });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
 
-  const tempShotDir = path.join(DEFAULT_CONFIG.runsDir, 'screenshots', 'server-test');
+  const tempShotDir = path.join(tmpRunsDir, 'screenshots', 'server-test');
   const tempShot = path.join(tempShotDir, 'sample.png');
 
   try {
@@ -131,9 +132,13 @@ test('HTTP API server handles status, CSV import, validation errors, screenshot 
     assert.equal(xlsxLoaded.preview.total, 2);
     assert.equal(xlsxLoaded.preview.eligible, 1);
     assert.equal(xlsxLoaded.preview.skippedPriorExport, 1);
+
+    // 8. Empty header-only CSV returns 400 cleanly; /api/sheets/sync rejects when no sheet ID is present
+    const noSheetSync = await fetch(`${baseUrl}/api/sheets/sync`, { method: 'POST' });
+    assert.equal(noSheetSync.status, 400);
   } finally {
-    await fs.rm(tempShotDir, { recursive: true, force: true }).catch(() => {});
     await new Promise((resolve) => server.close(resolve));
+    await fs.rm(tmpRunsDir, { recursive: true, force: true }).catch(() => {});
   }
 });
 
@@ -274,14 +279,23 @@ test('HTTP server enforces batch caps, live delay floors, pause/resume, manual a
     assert.equal(st.runStatus, 'idle');
     assert.equal(capturedConfig.maxPerRun, 20);
     assert.equal(capturedConfig.minDelayMs, 10_000);
+    assert.equal(capturedConfig.minActionDelayMs, 500);
+    assert.equal(capturedConfig.maxActionDelayMs, 1800);
     assert.equal(capturedDecision, 'approve');
     assert.equal(capturedReviewAction, 'resume');
 
-    // Verify invalid /api/approve returns 400 and /api/stop wakes paused approval cleanly
+    // Verify NaN/string timing inputs fall back safely via clampNumber and invalid /api/approve returns 400
     await fetch(`${baseUrl}/api/run`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ dryRun: true, requireApproval: true }),
+      body: JSON.stringify({
+        dryRun: true,
+        requireApproval: true,
+        minDelaySec: 'abc',
+        maxDelaySec: '',
+        minActionDelayMs: 900,
+        maxActionDelayMs: 300,
+      }),
     });
     await fetch(`${baseUrl}/api/pause`, { method: 'POST' });
     await new Promise((r) => setTimeout(r, 120));
@@ -301,6 +315,10 @@ test('HTTP server enforces batch caps, live delay floors, pause/resume, manual a
     const finalStatus = await (await fetch(`${baseUrl}/api/status`)).json();
     assert.equal(finalStatus.running, false);
     assert.equal(capturedDecision, 'stop');
+    assert.equal(capturedConfig.minDelayMs, 2_000);
+    assert.equal(capturedConfig.maxDelayMs, 7_000);
+    assert.equal(capturedConfig.minActionDelayMs, 900);
+    assert.equal(capturedConfig.maxActionDelayMs, 900);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

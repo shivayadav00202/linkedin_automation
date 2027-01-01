@@ -2,6 +2,7 @@ export function RunControlsCard({
   config,
   onConfigChange,
   isRunning,
+  authOpening = false,
   runStatus = 'idle',
   pendingApproval = null,
   manualReview = null,
@@ -26,7 +27,7 @@ export function RunControlsCard({
     if (mode === 'live') {
       const nextMinDelay = Math.max(
         10,
-        Number(config.minDelaySec) < 10 ? 45 : Number(config.minDelaySec),
+        Number(config.minDelaySec) < 10 ? 12 : Number(config.minDelaySec),
       );
       onConfigChange({
         ...config,
@@ -35,7 +36,7 @@ export function RunControlsCard({
         minDelaySec: nextMinDelay,
         maxDelaySec: Math.max(
           nextMinDelay,
-          Number(config.maxDelaySec) < 45 ? 120 : Number(config.maxDelaySec),
+          Number(config.maxDelaySec) < 12 ? 40 : Number(config.maxDelaySec),
         ),
       });
     } else {
@@ -43,10 +44,28 @@ export function RunControlsCard({
         ...config,
         runMode: mode,
         autoSync: false,
-        minDelaySec: 8,
-        maxDelaySec: 15,
+        minDelaySec: 2,
+        maxDelaySec: 7,
       });
     }
+  };
+
+  const handleMinActionDelayChange = (raw) => {
+    const val = Math.max(0, Math.min(10_000, Number.isFinite(Number(raw)) ? Number(raw) : 500));
+    onConfigChange({
+      ...config,
+      minActionDelayMs: val,
+      maxActionDelayMs: Math.max(val, Number(config.maxActionDelayMs ?? 1800)),
+    });
+  };
+
+  const handleMaxActionDelayChange = (raw) => {
+    const minVal = Number(config.minActionDelayMs ?? 500);
+    const val = Math.max(minVal, Math.min(10_000, Number.isFinite(Number(raw)) ? Number(raw) : minVal));
+    onConfigChange({
+      ...config,
+      maxActionDelayMs: val,
+    });
   };
 
   const handleMinDelayChange = (raw) => {
@@ -133,6 +152,34 @@ export function RunControlsCard({
             disabled={isRunning}
           />
         </div>
+
+        <div className="field">
+          <label htmlFor="minActionDelayMs">Action min (ms)</label>
+          <input
+            id="minActionDelayMs"
+            type="number"
+            min="0"
+            max="10000"
+            step="100"
+            value={config.minActionDelayMs ?? 500}
+            onChange={(e) => handleMinActionDelayChange(e.target.value)}
+            disabled={isRunning}
+          />
+        </div>
+
+        <div className="field">
+          <label htmlFor="maxActionDelayMs">Action max (ms)</label>
+          <input
+            id="maxActionDelayMs"
+            type="number"
+            min={config.minActionDelayMs ?? 500}
+            max="10000"
+            step="100"
+            value={config.maxActionDelayMs ?? 1800}
+            onChange={(e) => handleMaxActionDelayChange(e.target.value)}
+            disabled={isRunning}
+          />
+        </div>
       </div>
 
       <div className="row-flex" style={{ justifyContent: 'space-between' }}>
@@ -167,7 +214,7 @@ export function RunControlsCard({
               className="btn-primary"
               type="button"
               onClick={onStartRun}
-              disabled={!hasRows}
+              disabled={!hasRows || authOpening}
             >
               {isDry ? 'Run Preview' : 'Send Invites'}
             </button>

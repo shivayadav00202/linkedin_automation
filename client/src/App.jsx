@@ -21,8 +21,10 @@ export default function App() {
     fallbackSendWithoutNote: true,
     maxPerRun: 5,
     maxNoteLength: 200,
-    minDelaySec: 8,
-    maxDelaySec: 15,
+    minDelaySec: 2,
+    maxDelaySec: 7,
+    minActionDelayMs: 500,
+    maxActionDelayMs: 1800,
   });
 
   const [isRunning, setIsRunning] = useState(false);
@@ -52,6 +54,26 @@ export default function App() {
           setSheet(data.sheet);
           if (data.sheet.url) setSheetUrl(data.sheet.url);
         }
+        if (data.lastRun?.runConfig) {
+          const rc = data.lastRun.runConfig;
+          setConfig((prev) => ({
+            ...prev,
+            runMode: rc.dryRun === false ? 'live' : 'dry',
+            autoSync: Boolean(rc.autoSync),
+            requireApproval: Boolean(rc.requireApproval),
+            fallbackSendWithoutNote: rc.fallbackSendWithoutNote !== false,
+            maxPerRun: rc.maxPerRun ?? prev.maxPerRun,
+            minDelaySec: rc.minDelaySec ?? prev.minDelaySec,
+            maxDelaySec: rc.maxDelaySec ?? prev.maxDelaySec,
+            minActionDelayMs: rc.minActionDelayMs ?? prev.minActionDelayMs,
+            maxActionDelayMs: rc.maxActionDelayMs ?? prev.maxActionDelayMs,
+          }));
+        } else if (data.running && typeof data.lastRun?.dryRun === 'boolean') {
+          setConfig((prev) => ({
+            ...prev,
+            runMode: data.lastRun.dryRun ? 'dry' : 'live',
+          }));
+        }
         if (data.lastRun?.summary) {
           setRunSummary(data.lastRun.summary);
         }
@@ -80,6 +102,11 @@ export default function App() {
 
     evtSource.addEventListener('auth_started', () => {
       setAuthOpening(true);
+    });
+
+    evtSource.addEventListener('auth_state', (e) => {
+      const d = JSON.parse(e.data);
+      setAuthReady(Boolean(d.authReady));
     });
 
     evtSource.addEventListener('auth_done', (e) => {
@@ -204,6 +231,10 @@ export default function App() {
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to load sheet');
       setSheet(data);
+      setConfig((prev) => ({
+        ...prev,
+        autoSync: prev.runMode === 'live',
+      }));
       setOutcomesByRow({});
       setRunSummary(null);
       setSheetBanner({
@@ -219,6 +250,13 @@ export default function App() {
 
   const handleUploadFile = async (file) => {
     const ext = file.name.split('.').pop()?.toLowerCase();
+    if (ext !== 'csv' && ext !== 'xlsx') {
+      setSheetBanner({
+        kind: 'error',
+        text: 'Unsupported file type. Please upload a .xlsx or .csv file.',
+      });
+      return;
+    }
     setLoadingSheet(true);
     setSheetBanner({ kind: 'info', text: `Reading "${file.name}" (read-only)...` });
     try {
@@ -256,6 +294,10 @@ export default function App() {
       if (!res.ok) throw new Error(data.error || 'Failed to read file');
       setSheetUrl('');
       setSheet(data);
+      setConfig((prev) => ({
+        ...prev,
+        autoSync: prev.runMode === 'live',
+      }));
       setOutcomesByRow({});
       setRunSummary(null);
       setSheetBanner({
@@ -270,25 +312,38 @@ export default function App() {
   };
 
   const handleOpenAuth = async () => {
+    const switchAccount = authReady;
+    setAuthOpening(true);
+    setRunBanner({
+      kind: 'info',
+      text: switchAccount
+        ? `Clearing previous LinkedIn session and opening ${browserName}...`
+        : `Opening ${browserName} for manual LinkedIn login...`,
+    });
     try {
       const res = await fetch('/api/auth', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ switchAccount: authReady }),
+        body: JSON.stringify({ switchAccount }),
       });
       const data = await res.json();
       if (!res.ok) {
+        setAuthOpening(false);
         setRunBanner({ kind: 'error', text: data.error });
         return;
       }
-      setAuthOpening(true);
-      setRunBanner({
-        kind: 'info',
-        text: data.switchAccount
-          ? `Cleared previous session. Sign into your new LinkedIn account in ${data.browserName || browserName}.`
-          : `Sign into LinkedIn in the ${data.browserName || browserName} window. It will close automatically once signed in.`,
-      });
+      setRunBanner((prev) =>
+        prev?.kind === 'success'
+          ? prev
+          : {
+              kind: 'info',
+              text: data.switchAccount
+                ? `Cleared previous session. Sign into your new LinkedIn account in ${data.browserName || browserName}.`
+                : `Sign into LinkedIn in the ${data.browserName || browserName} window. It will close automatically once signed in.`,
+            },
+      );
     } catch (err) {
+      setAuthOpening(false);
       setRunBanner({ kind: 'error', text: err.message || 'Could not open LinkedIn login window.' });
     }
   };
@@ -327,6 +382,8 @@ export default function App() {
           maxNoteLength: config.maxNoteLength,
           minDelaySec: config.minDelaySec,
           maxDelaySec: config.maxDelaySec,
+          minActionDelayMs: config.minActionDelayMs,
+          maxActionDelayMs: config.maxActionDelayMs,
         }),
       });
       const data = await res.json();
@@ -387,11 +444,15 @@ export default function App() {
   };
 
   const handleStopRun = async () => {
+    setPendingApproval(null);
+    setManualReview(null);
+    setRunBanner({ kind: 'info', text: 'Stop requested — halting cleanly after current step.' });
     try {
-      await fetch('/api/stop', { method: 'POST' });
-      setPendingApproval(null);
-      setManualReview(null);
-      setRunBanner({ kind: 'info', text: 'Stop requested — halting cleanly after current step.' });
+      const res = await fetch('/api/stop', { method: 'POST' });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setRunBanner({ kind: 'error', text: data.error || 'Failed to stop run.' });
+      }
     } catch (err) {
       setRunBanner({ kind: 'error', text: err.message || 'Failed to stop run.' });
     }
@@ -424,7 +485,12 @@ export default function App() {
 
   return (
     <div className="container">
-      <HeaderBar authReady={authReady} authOpening={authOpening} onOpenAuth={handleOpenAuth} />
+      <HeaderBar
+        authReady={authReady}
+        authOpening={authOpening}
+        isRunning={isRunning}
+        onOpenAuth={handleOpenAuth}
+      />
 
       <SheetLoaderCard
         sheetUrl={sheetUrl}
@@ -432,6 +498,7 @@ export default function App() {
         onLoadSheet={handleLoadSheet}
         onUploadFile={handleUploadFile}
         loading={loadingSheet}
+        isRunning={isRunning}
         sheet={sheet}
         banner={sheetBanner}
       />
@@ -440,6 +507,7 @@ export default function App() {
         config={config}
         onConfigChange={setConfig}
         isRunning={isRunning}
+        authOpening={authOpening}
         runStatus={runStatus}
         pendingApproval={pendingApproval}
         manualReview={manualReview}
@@ -449,8 +517,11 @@ export default function App() {
           sheet?.spreadsheetId &&
             Object.values(outcomesByRow).some(
               (r) =>
+                r.sheetSynced !== true &&
                 !r.skippedBeforeVisit &&
                 !r.deferred &&
+                r.newStatus !== 'Manual Review Required' &&
+                r.newStatus !== 'Needs Review' &&
                 !String(r.requestStatus || '').startsWith('Dry Run -'),
             ),
         )}

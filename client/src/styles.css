@@ -459,6 +459,8 @@ a:hover {
 
 .modal-box img {
   width: 100%;
+  max-height: 75vh;
+  object-fit: contain;
   border-radius: 6px;
   border: 1px solid var(--border);
 }

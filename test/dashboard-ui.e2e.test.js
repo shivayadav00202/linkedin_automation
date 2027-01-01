@@ -164,10 +164,12 @@ test('Interactive React dashboard supports file upload, delay/batch config, manu
     await page.locator('text=Jordan Patel').waitFor({ state: 'visible' });
     await page.locator('button.filter-pill:has-text("All (2)")').click();
 
-    // Configure batch size, delays, and manual approval toggle in React controls
+    // Configure batch size, inter-prospect delays, intra-workflow action delays, and manual approval toggle in React controls
     await page.locator('#maxPerRun').fill('3');
     await page.locator('#minDelaySec').fill('4');
     await page.locator('#maxDelaySec').fill('9');
+    await page.locator('#minActionDelayMs').fill('500');
+    await page.locator('#maxActionDelayMs').fill('1200');
     await page.locator('label.checkbox-row:has-text("Require manual approval") input[type="checkbox"]').check();
     await page.locator('label.checkbox-row:has-text("Send without a note") input[type="checkbox"]').waitFor({ state: 'visible' });
 
@@ -197,6 +199,8 @@ test('Interactive React dashboard supports file upload, delay/batch config, manu
     assert.equal(capturedFirstRunOpts.maxPerRun, 3);
     assert.equal(capturedFirstRunOpts.minDelayMs, 4000);
     assert.equal(capturedFirstRunOpts.maxDelayMs, 9000);
+    assert.equal(capturedFirstRunOpts.minActionDelayMs, 500);
+    assert.equal(capturedFirstRunOpts.maxActionDelayMs, 1200);
     assert.equal(capturedFirstRunOpts.requireApproval, true);
 
     // 2. Start second run -> Click Stop mid-run -> Verify clean halt to idle
@@ -208,6 +212,308 @@ test('Interactive React dashboard supports file upload, delay/batch config, manu
     await page.locator('button:has-text("Run Preview")').waitFor({ state: 'visible' });
     assert.match(await page.locator('.notice').last().innerText(), /Stopped by user/i);
     assert.deepEqual(pageErrors, []);
+  } finally {
+    await browser.close().catch(() => {});
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('Exhaustive React UI element audit: auth toggle, Google Sheet load/sync, 105-row pagination, all filters, modals, live confirm, reload recovery, and mobile layout (mocked)', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'li-ui-audit-'));
+  const runsDir = path.join(tmpDir, 'runs');
+  const shotDir = path.join(runsDir, 'screenshots', 'audit');
+  await fs.mkdir(shotDir, { recursive: true });
+  const fakePng = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  const approvalShot = path.join(shotDir, 'approval.png');
+  const reviewShot = path.join(shotDir, 'review.png');
+  const rowShot = path.join(shotDir, 'row.png');
+  await fs.writeFile(approvalShot, fakePng);
+  await fs.writeFile(reviewShot, fakePng);
+  await fs.writeFile(rowShot, fakePng);
+
+  const badFilePath = path.join(tmpDir, 'unsupported.txt');
+  await fs.writeFile(badFilePath, 'not a sheet', 'utf8');
+  const csvPath = path.join(tmpDir, 'sample.csv');
+  await fs.writeFile(
+    csvPath,
+    'Name,LinkedIn Profile URL,Connection Status,Personalized Message\nCSV Alice,https://www.linkedin.com/in/csv-alice/,Not Connected,Hi CSV Alice!\n',
+    'utf8',
+  );
+
+  // Build 105 rows across all categories (eligible, prior-export, long note review, skipped, XSS-invalid url)
+  const make105SheetRows = () => {
+    const out = [];
+    for (let i = 1; i <= 102; i += 1) {
+      out.push({
+        rowNumber: i + 1,
+        Name: `Eligible User ${i}`,
+        'LinkedIn Profile URL': `https://www.linkedin.com/in/eligible-user-${i}/`,
+        'Connection Status': 'Not Connected',
+        'Personalized Message': `Hi User ${i}, short opener!`,
+      });
+    }
+    out.push({
+      rowNumber: 104,
+      Name: 'Prior User',
+      'Previous list / outreach status': 'Matches prior 1,000 export',
+      'LinkedIn Profile URL': 'https://www.linkedin.com/in/prior-user/',
+      'Outreach status (editable)': 'Not contacted / verify prior status',
+      'Suggested LinkedIn opener': 'Hi Prior!',
+    });
+    out.push({
+      rowNumber: 105,
+      Name: 'Long Note User',
+      'LinkedIn URL': 'https://www.linkedin.com/in/long-note-user/',
+      'Outreach status (editable)': 'Not contacted / verify prior status',
+      'Suggested LinkedIn opener': 'X'.repeat(215),
+    });
+    out.push({
+      rowNumber: 106,
+      Name: 'Invalid Link User',
+      'LinkedIn Profile URL': 'javascript:alert(1)',
+      'Connection Status': 'Not Connected',
+      'Personalized Message': 'Hi!',
+    });
+    return out;
+  };
+
+  let authCalls = 0;
+  let mockSignedIn = false;
+  let capturedLiveRunOpts = null;
+  let syncCalls = 0;
+
+  const server = createAppServer({
+    port: 0,
+    runsDir,
+    authChecker: async () => mockSignedIn,
+    authRunner: async ({ switchAccount }) => {
+      authCalls += 1;
+      await new Promise((r) => setTimeout(r, 30));
+      mockSignedIn = !switchAccount;
+      return { signedIn: mockSignedIn, browserName: 'Brave' };
+    },
+    googleSheetLoader: async (urlOrId) => ({
+      source: 'gsheets-cli',
+      spreadsheetId: urlOrId.trim(),
+      sheetTitle: 'Prospects',
+      headers: [
+        'Name',
+        'LinkedIn Profile URL',
+        'Connection Status',
+        'Personalized Message',
+        'Connection Request Status',
+      ],
+      rows: make105SheetRows(),
+    }),
+    googleSheetSyncer: async ({ results }) => {
+      syncCalls += 1;
+      return {
+        updatedCells: 1,
+        updates: [{ rowNumber: results[0].rowNumber, range: "'Prospects'!C2", value: 'Skipped' }],
+      };
+    },
+    batchRunner: async (_rows, opts) => {
+      capturedLiveRunOpts = opts;
+      opts.onProgress({ type: 'run_started', runId: 'audit-live', totalEligible: 1, dryRun: opts.dryRun });
+      opts.onProgress({
+        type: 'row_start',
+        rowNumber: 2,
+        name: 'Eligible User 1',
+        profileUrl: 'https://www.linkedin.com/in/eligible-user-1/',
+      });
+      const proposal = {
+        rowNumber: 2,
+        name: 'Eligible User 1',
+        company: 'AuditCo',
+        title: 'VP People',
+        profileUrl: 'https://www.linkedin.com/in/eligible-user-1/',
+        personalizedMessage: 'Hi User 1, short opener!',
+        actionStage: 'connect_without_note',
+        dryRun: opts.dryRun,
+        screenshotPath: approvalShot,
+      };
+      opts.onProgress({ type: 'approval_required', ...proposal });
+      const decision = await opts.onApprovalRequired(proposal);
+      assert.equal(decision, 'skip');
+
+      const r2 = {
+        rowNumber: 2,
+        name: 'Eligible User 1',
+        profileUrl: 'https://www.linkedin.com/in/eligible-user-1/',
+        previousStatus: 'Not Connected',
+        newStatus: 'Skipped',
+        requestStatus: 'Skipped',
+        screenshotPath: rowShot,
+        note: 'Skipped during audit approval',
+      };
+      opts.onProgress({ type: 'row_done', result: r2 });
+
+      const secIssue = {
+        kind: 'security_check',
+        reason: 'Mock verification audit',
+        rowNumber: 3,
+        name: 'Eligible User 2',
+        screenshotPath: reviewShot,
+      };
+      opts.onProgress({ type: 'manual_review_required', ...secIssue });
+      const reviewAction = await opts.onManualReviewRequired(secIssue);
+      assert.equal(reviewAction, 'stop');
+
+      const results = [r2];
+      const summary = {
+        dryRun: opts.dryRun,
+        processed: 1,
+        statusCounts: {
+          sent: 0,
+          sentWithoutNote: 0,
+          messagesSent: 0,
+          alreadyConnected: 0,
+          alreadyPending: 0,
+          skipped: 1,
+          skippedPriorExport: 1,
+          needsReview: 1,
+          manualReviewRequired: 1,
+          failed: 0,
+          dryRunReady: 0,
+          deferred: 0,
+        },
+        haltedReason: 'Stopped after security check',
+      };
+      opts.onProgress({ type: 'run_finished', runId: 'audit-live', summary, results });
+      return { summary, results };
+    },
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const browser = await chromium.launch(getHeadlessLaunchOptions());
+
+  const consoleErrors = [];
+  const pageErrors = [];
+  const serverErrors = [];
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    page.on('console', (msg) => {
+      if (msg.type() === 'error') consoleErrors.push(msg.text());
+    });
+    page.on('pageerror', (err) => pageErrors.push(err.message));
+    page.on('response', (res) => {
+      if (res.status() >= 500) serverErrors.push(`${res.status()} ${res.url()}`);
+    });
+
+    await page.goto(baseUrl, { waitUntil: 'networkidle' });
+
+    // 1. Auth button toggle (Sign in -> Signed in -> Switch account)
+    const signInBtn = page.locator('.session-box button');
+    await signInBtn.click();
+    await page.locator('.session-label:has-text("LinkedIn: Signed in")').waitFor({ state: 'visible' });
+    await page.locator('.session-box button:has-text("Switch account")').waitFor({ state: 'visible' });
+    await page.locator('.session-box button:has-text("Switch account")').click();
+    await page.locator('.session-label:has-text("LinkedIn: Sign in needed")').waitFor({ state: 'visible' });
+    assert.equal(authCalls, 2);
+
+    // 2. Empty Google Sheet submit + unsupported file type banner
+    await page.locator('button:has-text("Load Sheet")').click();
+    await page.locator('.notice.error:has-text("Paste a Google Sheet URL first.")').waitFor({ state: 'visible' });
+    await page.locator('input[type="file"]').setInputFiles(badFilePath);
+    await page.locator('.notice.error:has-text("Unsupported file type")').waitFor({ state: 'visible' });
+
+    // 3. CSV upload test + invalid link non-clickable span check, then load 105-row bare Google Sheet ID
+    await page.locator('input[type="file"]').setInputFiles(csvPath);
+    await page.locator('.person-name:has-text("CSV Alice")').waitFor({ state: 'visible' });
+
+    const sheetInput = page.locator('input[placeholder*="spreadsheets/d/"]');
+    await sheetInput.fill('1AuditSheetBareIdExample1234567890');
+    await page.locator('button:has-text("Load Sheet")').click();
+    await page.locator('button.filter-pill:has-text("Eligible (102)")').waitFor({ state: 'visible' });
+
+    // 4. Filter pills & 105-row Pagination Prev / Next
+    await page.locator('text=Showing 1–100 of 105').waitFor({ state: 'visible' });
+    await page.locator('.pagination-controls button:has-text("Next")').click();
+    await page.locator('text=Showing 101–105 of 105').waitFor({ state: 'visible' });
+    // XSS/malformed URL renders safely as <span>, never clickable <a>
+    assert.equal(await page.locator('a[href^="javascript:"]').count(), 0);
+    await page.locator('.pagination-controls button:has-text("Prev")').click();
+    await page.locator('text=Showing 1–100 of 105').waitFor({ state: 'visible' });
+
+    for (const pillLabel of ['Prior Export (1)', 'Needs Review (1)', 'Skipped / Other (1)', 'Eligible (102)', 'All (105)']) {
+      await page.locator(`button.filter-pill:has-text("${pillLabel}")`).click();
+    }
+
+    // 5. Mode switch Live -> Cancel confirm -> Accept confirm & mid-run UI lock
+    await page.locator('#runMode').selectOption('live');
+    await page.locator('button:has-text("Send Invites")').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('#minDelaySec').inputValue(), '12');
+    assert.equal(await page.locator('#maxDelaySec').inputValue(), '40');
+
+    const fallbackCb = page.locator('label.checkbox-row:has-text("Send without a note") input[type="checkbox"]');
+    await fallbackCb.uncheck();
+    await fallbackCb.check();
+    await page.locator('label.checkbox-row:has-text("Require manual approval") input[type="checkbox"]').check();
+
+    // First click Dismisses confirm -> zero run started
+    page.once('dialog', (d) => d.dismiss());
+    await page.locator('button:has-text("Send Invites")').click();
+    await page.locator('button:has-text("Send Invites")').waitFor({ state: 'visible' });
+    assert.equal(capturedLiveRunOpts, null);
+
+    // Second click Accepts confirm -> verify Sheet inputs & auth toggle disable mid-run!
+    page.once('dialog', (d) => d.accept());
+    await page.locator('button:has-text("Send Invites")').click();
+    await page.locator('text=Approve Connect Without Note — Row #2: Eligible User 1').waitFor({ state: 'visible' });
+    assert.equal(await page.locator('button:has-text("Load Sheet")').isDisabled(), true);
+    assert.equal(await page.locator('button:has-text("Upload .xlsx / .csv")').isDisabled(), true);
+    assert.equal(await page.locator('.session-box button').isDisabled(), true);
+
+    // Reload mid-run during awaiting_approval -> /api/status restores approval prompt & Live config!
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.locator('text=Approve Connect Without Note — Row #2: Eligible User 1').waitFor({ state: 'visible' });
+
+    // View Modal Screenshot -> confirm PNG image loaded -> close via Escape
+    await page.locator('button:has-text("View Modal Screenshot")').click();
+    await page.locator('.modal-box img').waitFor({ state: 'visible' });
+    assert.ok(await page.locator('.modal-box img').evaluate((img) => img.complete && img.naturalWidth > 0));
+    await page.keyboard.press('Escape');
+    await page.locator('.modal-box').waitFor({ state: 'hidden' });
+
+    // Skip prospect -> inspect manualReview Screenshot via backdrop click -> Stop Run
+    await page.locator('button:has-text("Skip Prospect")').click();
+    await page.locator('text=Manual Review Required').waitFor({ state: 'visible' });
+    await page.locator('button:has-text("View Screenshot")').click();
+    await page.locator('.modal-box').waitFor({ state: 'visible' });
+    await page.locator('.modal-backdrop').click({ position: { x: 5, y: 5 } });
+    await page.locator('.modal-box').waitFor({ state: 'hidden' });
+    await page.locator('button:has-text("Stop Run")').click();
+    await page.locator('button:has-text("Send Invites")').waitFor({ state: 'visible' });
+
+    // 6. Test table View preview image + Close button & Update Google Sheet button
+    await page.locator('button:has-text("View preview image")').first().click();
+    await page.locator('.modal-box button:has-text("Close")').click();
+    await page.locator('.modal-box').waitFor({ state: 'hidden' });
+
+    await page.locator('button:has-text("Update Google Sheet")').click();
+    await page.locator('.notice.success:has-text("Updated 1 cell(s) in Google Sheets.")').waitFor({ state: 'visible' });
+    await page.locator('span.badge:has-text("Sheet updated")').waitFor({ state: 'visible' });
+    await page.locator('button:has-text("Update Google Sheet")').waitFor({ state: 'hidden' });
+    assert.equal(syncCalls, 1);
+
+    // 7. Mobile viewport responsiveness check (375x812 -> zero horizontal overflow)
+    await page.setViewportSize({ width: 375, height: 812 });
+    const hasHorizontalOverflow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth,
+    );
+    assert.equal(hasHorizontalOverflow, false);
+
+    assert.deepEqual(consoleErrors, []);
+    assert.deepEqual(pageErrors, []);
+    assert.deepEqual(serverErrors, []);
   } finally {
     await browser.close().catch(() => {});
     await new Promise((resolve) => server.close(resolve));
