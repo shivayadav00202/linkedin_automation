@@ -11,6 +11,7 @@ export default function App() {
   const [authOpening, setAuthOpening] = useState(false);
   const [sheetUrl, setSheetUrl] = useState('');
   const [sheet, setSheet] = useState(null);
+  const [sheetSync, setSheetSync] = useState(null);
   const [loadingSheet, setLoadingSheet] = useState(false);
   const [sheetBanner, setSheetBanner] = useState(null);
 
@@ -53,6 +54,9 @@ export default function App() {
         if (data.sheet) {
           setSheet(data.sheet);
           if (data.sheet.url) setSheetUrl(data.sheet.url);
+        }
+        if (data.sheetSync) {
+          setSheetSync(data.sheetSync);
         }
         if (data.lastRun?.runConfig) {
           const rc = data.lastRun.runConfig;
@@ -194,9 +198,17 @@ export default function App() {
           setOutcomesByRow(map);
         }
         const halted = evt.summary?.haltedReason ? ` (${evt.summary.haltedReason})` : '';
+        const failedSync = !evt.summary?.dryRun
+          ? (evt.results || []).find((r) => r.sheetSynced === false && r.sheetSyncError)
+          : null;
+        const syncNote = failedSync
+          ? ` Google Sheet auto-update failed: ${failedSync.sheetSyncError}`
+          : '';
         setRunBanner({
-          kind: evt.summary?.haltedReason ? 'error' : 'success',
-          text: `${evt.summary?.dryRun ? 'Preview complete' : 'Batch complete'}: checked ${evt.summary?.processed ?? 0} profile(s)${halted}.`,
+          kind: evt.summary?.haltedReason || failedSync ? 'error' : 'success',
+          text: evt.summary?.dryRun
+            ? `Preview complete: checked ${evt.summary?.processed ?? 0} profile(s)${halted || ' (0 invites sent — switch Mode to "Send invites (Live)" to send)'}.`
+            : `Batch complete: checked ${evt.summary?.processed ?? 0} profile(s)${halted}.${syncNote}`,
         });
       }
     });
@@ -500,6 +512,7 @@ export default function App() {
         loading={loadingSheet}
         isRunning={isRunning}
         sheet={sheet}
+        sheetSync={sheetSync}
         banner={sheetBanner}
       />
 
@@ -513,8 +526,10 @@ export default function App() {
         manualReview={manualReview}
         runSummary={runSummary}
         hasRows={Boolean(sheet?.preview?.rows?.length)}
+        hasResults={Object.keys(outcomesByRow).length > 0}
         canSync={Boolean(
           sheet?.spreadsheetId &&
+            runSummary?.dryRun === false &&
             Object.values(outcomesByRow).some(
               (r) =>
                 r.sheetSynced !== true &&

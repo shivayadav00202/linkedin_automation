@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createAppServer } from '../src/server.js';
+import { loadLocalEnvFile } from '../src/env.js';
 import { buildSampleProspectWorkbook } from './fixtures/sample-workbook.js';
 
 test('HTTP API server handles status, CSV import, validation errors, screenshot security, and 0-eligible dry runs', async () => {
@@ -321,6 +322,153 @@ test('HTTP server enforces batch caps, live delay floors, pause/resume, manual a
     assert.equal(capturedConfig.maxActionDelayMs, 900);
   } finally {
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('POST /api/sheets/sync rejects preview (dryRun) results cleanly with 400', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'li-srv-dry-sync-'));
+  const mockBatchRunner = async (rows, opts) => {
+    const results = [
+      {
+        rowNumber: 2,
+        name: rows[0].Name,
+        profileUrl: rows[0]['LinkedIn Profile URL'],
+        previousStatus: 'Not Connected',
+        newStatus: 'Skipped',
+        requestStatus: 'Skipped',
+        note: 'Skipped in preview (email required)',
+      },
+    ];
+    const summary = {
+      dryRun: opts.dryRun,
+      processed: 1,
+      statusCounts: { skipped: 1 },
+      haltedReason: null,
+    };
+    opts.onProgress({ type: 'run_started', runId: 'dry-sync-guard', totalEligible: 1, dryRun: opts.dryRun });
+    opts.onProgress({ type: 'row_done', result: results[0] });
+    opts.onProgress({ type: 'run_finished', runId: 'dry-sync-guard', summary, results });
+    return { summary, results };
+  };
+
+  const server = createAppServer({
+    port: 0,
+    runsDir: tmpDir,
+    googleSheetLoader: async () => ({
+      source: 'gsheets-cli',
+      spreadsheetId: 'SHEET_DRY_GUARD',
+      sheetTitle: 'Prospects',
+      headers: ['Name', 'LinkedIn Profile URL', 'Connection Status', 'Personalized Message'],
+      rows: [
+        {
+          rowNumber: 2,
+          Name: 'Dry User',
+          'LinkedIn Profile URL': 'https://www.linkedin.com/in/dry-user-guard/',
+          'Connection Status': 'Not Connected',
+          'Personalized Message': 'Hi Dry User!',
+        },
+      ],
+    }),
+    batchRunner: mockBatchRunner,
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const loadRes = await fetch(`${baseUrl}/api/sheets/load`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        url: 'https://docs.google.com/spreadsheets/d/SHEET_DRY_GUARD/edit',
+      }),
+    });
+    assert.equal(loadRes.status, 200);
+
+    const runRes = await fetch(`${baseUrl}/api/run`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dryRun: true, autoSync: false }),
+    });
+    assert.equal(runRes.status, 202);
+    await new Promise((r) => setTimeout(r, 40));
+
+    const syncRes = await fetch(`${baseUrl}/api/sheets/sync`, { method: 'POST' });
+    assert.equal(syncRes.status, 400);
+    const syncData = await syncRes.json();
+    assert.match(syncData.error, /Preview runs do not update Google Sheets/i);
+
+    // CSV export endpoint exports latest run results safely with formula guarding
+    const csvRes = await fetch(`${baseUrl}/api/results/export-csv`);
+    assert.equal(csvRes.status, 200);
+    assert.match(csvRes.headers.get('content-type') || '', /text\/csv/i);
+    const csvText = await csvRes.text();
+    assert.match(csvText, /Dry User/);
+    assert.match(csvText, /Skipped/);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('Server enforces optional DASHBOARD_PASSWORD Basic Auth, exposes sheetSync status, and loadLocalEnvFile reads .env cleanly', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'li-srv-auth-env-'));
+  const envFile = path.join(tmpDir, '.env');
+  const testVar = 'LI_TEST_ENV_VAR_2699';
+  const prevVal = process.env[testVar];
+  delete process.env[testVar];
+
+  await fs.writeFile(
+    envFile,
+    `# Comment line\n${testVar}="hello\\nworld"\nexport EXISTING_KEY=skip\n`,
+    'utf8',
+  );
+  const loaded = loadLocalEnvFile(envFile);
+  assert.equal(loaded, true);
+  assert.equal(process.env[testVar], 'hello\nworld');
+
+  if (prevVal === undefined) delete process.env[testVar];
+  else process.env[testVar] = prevVal;
+  delete process.env.EXISTING_KEY;
+
+  const server = createAppServer({
+    port: 0,
+    runsDir: tmpDir,
+    dashboardPassword: 'manager-secret-pw',
+    sheetSyncStatus: () => ({
+      configured: true,
+      mode: 'service-account',
+      clientEmail: 'bot@demo.iam.gserviceaccount.com',
+      error: null,
+    }),
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const unauth = await fetch(`${baseUrl}/api/status`);
+    assert.equal(unauth.status, 401);
+
+    const badAuth = await fetch(`${baseUrl}/api/status`, {
+      headers: { Authorization: `Basic ${Buffer.from('mgr:wrong').toString('base64')}` },
+    });
+    assert.equal(badAuth.status, 401);
+
+    const authHeaders = {
+      Authorization: `Basic ${Buffer.from('mgr:manager-secret-pw').toString('base64')}`,
+    };
+    const okStatus = await fetch(`${baseUrl}/api/status`, { headers: authHeaders });
+    assert.equal(okStatus.status, 200);
+    const statusJson = await okStatus.json();
+    assert.equal(statusJson.sheetSync?.configured, true);
+    assert.equal(statusJson.sheetSync?.clientEmail, 'bot@demo.iam.gserviceaccount.com');
+
+    const emptyCsv = await fetch(`${baseUrl}/api/results/export-csv`, { headers: authHeaders });
+    assert.equal(emptyCsv.status, 404);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 });
 

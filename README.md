@@ -4,7 +4,7 @@ Automates cautious, personalized LinkedIn connection requests from a Google Shee
 
 ## Architecture
 
-1. **Google Sheets & Local Workbooks (`src/gsheets-bridge.js`, `src/sheets-io.js`, `src/xlsx-reader.js`):** Reads rows directly via the `gsheets` CLI (or CSV export for link-shared sheets) as well as read-only local `.xlsx` / `.csv` / `.json` files (never modifying source workbooks), and syncs processed status columns back to Google Sheets.
+1. **Google Sheets & Local Workbooks (`src/gsheets-bridge.js`, `src/sheets-io.js`, `src/xlsx-reader.js`):** Supports permanent **Google Service Account** read/write sync (`service-account.json` or `.env`), Antigravity `gsheets` CLI / link-shared CSV fallback, read-only local `.xlsx` / `.csv` / `.json` uploads, and one-click **Download CSV** results export.
 2. **Validation & Deduplication (`src/validation.js`):** Normalizes LinkedIn `/in/` URLs, auto-skips rows matching prior outreach exports (`Skipped - Prior Export`), flags notes over `200` chars (`Needs Review`) without trimming, skips already-handled rows (`Sent`, `Pending`, `Accepted`, `Message Sent`, `Skipped`), and blocks duplicates across both the loaded sheet and `runs/outreach-history.json`.
 3. **Browser Automation (`src/linkedin-bot.js`):** Uses Brave when installed (`.brave-profile/`) and **automatically falls back to Google Chrome** (`channel: 'chrome'` + `.chrome-profile/`) if Brave is absent (or force Chrome via `--browser chrome` / `BROWSER=chrome`). Uses event-based DOM waits, contextual moderate variable delays, `"Send without a note"` fallback when note quota is reached, and unmodified post-acceptance follow-up DMs.
 4. **React Web UI (`client/` + `src/server.js`):** Light-mode dashboard (`http://127.0.0.1:3456`) with Google Sheet link or `.xlsx`/`.csv` upload, batch/delay bounds, manual approval & security review gates, Pause/Resume/Stop controls, filters, pagination, and preview modal.
@@ -21,6 +21,18 @@ npm run auth
 - `npm run auth` opens Brave (or Chrome if Brave isn't installed) at LinkedIn login and automatically saves the session once your feed loads.
 - Pass `--browser chrome` (e.g. `npm run auth -- --browser chrome` or `BROWSER=chrome npm run ui`) to use Google Chrome explicitly.
 - Use `npm run auth -- --switch` (or **Switch account** in the UI) to clear the previous LinkedIn session and log into another account.
+- **Windows 1-click start for managers:** Double-click `start-dashboard.bat` (auto-installs if needed, builds the UI, starts the local server, and opens `http://127.0.0.1:3456`).
+
+### Permanent Google Sheets Auto-Sync (Recommended for Managers & Deployments)
+
+To make **Load Sheet**, live per-row auto-sync, and **Update Google Sheet** work permanently on any machine without needing Antigravity or manual CLI logins:
+
+1. In [Google Cloud Console](https://console.cloud.google.com/), create/select a project and enable **Google Sheets API**.
+2. Go to **IAM & Admin -> Service Accounts -> Create Service Account** -> download a **JSON key**.
+3. Save that file in the project root as `service-account.json` (gitignored automatically) **or** configure `.env` from `.env.example` (`GOOGLE_SERVICE_ACCOUNT_FILE` / `GOOGLE_SERVICE_ACCOUNT_JSON`).
+4. Open your Google Sheet -> click **Share** -> add the service account email (`...@...iam.gserviceaccount.com`) as **Editor** (the dashboard shows a **Copy email** badge automatically when configured).
+
+For remote VM/VPS deployments behind a reverse proxy, set `HOST=0.0.0.0` and `DASHBOARD_PASSWORD=<strong-password>` in `.env`.
 
 ## Usage
 

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { chromium } from 'playwright-core';
 import { createAppServer } from '../src/server.js';
+import { formatGsheetsError } from '../src/gsheets-bridge.js';
 import { resolveBrowserLaunchConfig } from '../src/linkedin-bot.js';
 import { buildSampleProspectWorkbook } from './fixtures/sample-workbook.js';
 
@@ -514,6 +515,140 @@ test('Exhaustive React UI element audit: auth toggle, Google Sheet load/sync, 10
     assert.deepEqual(consoleErrors, []);
     assert.deepEqual(pageErrors, []);
     assert.deepEqual(serverErrors, []);
+  } finally {
+    await browser.close().catch(() => {});
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test('Dashboard hides Update Google Sheet on Preview (even with Skipped row), renders 6-column grid on desktop, and surfaces auto-sync errors in Live mode (mocked)', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'li-ui-sync-ux-'));
+  let runIdx = 0;
+
+  const server = createAppServer({
+    port: 0,
+    runsDir: tmpDir,
+    authChecker: async () => true,
+    sheetSyncStatus: () => ({
+      configured: true,
+      mode: 'service-account',
+      clientEmail: 'sync-bot@demo.iam.gserviceaccount.com',
+      error: null,
+    }),
+    googleSheetLoader: async () => ({
+      source: 'gsheets-cli',
+      spreadsheetId: '1SyncUxTestSheet1234567890',
+      sheetTitle: 'Prospects',
+      headers: [
+        'Name',
+        'LinkedIn Profile URL',
+        'Connection Status',
+        'Personalized Message',
+        'Connection Request Status',
+      ],
+      rows: [
+        {
+          rowNumber: 2,
+          Name: 'Skip Preview Row',
+          'LinkedIn Profile URL': 'https://www.linkedin.com/in/skip-preview-row/',
+          'Connection Status': 'Not Connected',
+          'Personalized Message': 'Hi there!',
+        },
+      ],
+    }),
+    googleRowSyncer: async () => {
+      throw new Error(
+        formatGsheetsError({
+          stderr:
+            "Error: no credentials found: run 'gsheets auth login' to log in, or set GCLI_ACCESS_TOKEN",
+        }),
+      );
+    },
+    batchRunner: async (_rows, opts) => {
+      runIdx += 1;
+      opts.onProgress({ type: 'run_started', runId: `sync-ux-${runIdx}`, totalEligible: 1, dryRun: opts.dryRun });
+      const result =
+        runIdx === 1
+          ? {
+              rowNumber: 2,
+              name: 'Skip Preview Row',
+              profileUrl: 'https://www.linkedin.com/in/skip-preview-row/',
+              previousStatus: 'Not Connected',
+              newStatus: 'Skipped',
+              requestStatus: 'Skipped',
+              note: 'Email verification required by LinkedIn',
+            }
+          : {
+              rowNumber: 2,
+              name: 'Skip Preview Row',
+              profileUrl: 'https://www.linkedin.com/in/skip-preview-row/',
+              previousStatus: 'Not Connected',
+              newStatus: 'Pending',
+              requestStatus: 'Sent',
+              note: 'Sent in live mode',
+            };
+      if (runIdx === 2 && opts.onRowProcessed) {
+        try {
+          await opts.onRowProcessed(result);
+        } catch (err) {
+          result.sheetSynced = false;
+          result.sheetSyncError = err.message;
+        }
+      }
+      const summary = {
+        dryRun: opts.dryRun,
+        processed: 1,
+        statusCounts:
+          runIdx === 1
+            ? { sent: 0, skipped: 1 }
+            : { sent: 1, skipped: 0 },
+        haltedReason: null,
+      };
+      opts.onProgress({ type: 'row_done', result });
+      opts.onProgress({ type: 'run_finished', runId: `sync-ux-${runIdx}`, summary, results: [result] });
+      return { summary, results: [result] };
+    },
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const browser = await chromium.launch(getHeadlessLaunchOptions());
+
+  try {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+    const page = await context.newPage();
+    await page.goto(baseUrl, { waitUntil: 'networkidle' });
+
+    await page.locator('input[placeholder*="spreadsheets/d/"]').fill('1SyncUxTestSheet1234567890');
+    await page.locator('button:has-text("Load Sheet")').click();
+    await page.locator('.person-name:has-text("Skip Preview Row")').waitFor({ state: 'visible' });
+    await page.locator('text=Auto-sync ready').waitFor({ state: 'visible' });
+    await page.locator('code:has-text("sync-bot@demo.iam.gserviceaccount.com")').waitFor({ state: 'visible' });
+
+    // Confirm all 6 Run Automation fields sit on a single horizontal row on desktop
+    const modeBox = await page.locator('#runMode').boundingBox();
+    const actionMaxBox = await page.locator('#maxActionDelayMs').boundingBox();
+    assert.ok(modeBox && actionMaxBox);
+    assert.ok(Math.abs(modeBox.y - actionMaxBox.y) <= 2, 'Expected 6-column grid row on desktop');
+
+    // Preview run with a Skipped row must NOT render Update Google Sheet button, but shows Download CSV
+    await page.locator('button:has-text("Run Preview")').click();
+    await page
+      .locator('.notice.success:has-text("switch Mode to \\"Send invites (Live)\\"")')
+      .waitFor({ state: 'visible' });
+    assert.equal(await page.locator('button:has-text("Update Google Sheet")').count(), 0);
+    await page.locator('a:has-text("Download CSV")').waitFor({ state: 'visible' });
+
+    // Live run surfaces friendly gsheets auth failure and keeps Update Google Sheet available
+    await page.locator('#runMode').selectOption('live');
+    page.once('dialog', (d) => d.accept());
+    await page.locator('button:has-text("Send Invites")').click();
+    await page
+      .locator('.notice.error:has-text("Google Sheet auto-update failed: Google Sheets write login is missing")')
+      .waitFor({ state: 'visible' });
+    await page.locator('button:has-text("Update Google Sheet")').waitFor({ state: 'visible' });
   } finally {
     await browser.close().catch(() => {});
     await new Promise((resolve) => server.close(resolve));

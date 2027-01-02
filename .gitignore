@@ -10,6 +10,8 @@ data/*.local.xlsx
 .env
 .env.*
 !.env.example
+*service-account*.json
+*credentials*.json
 *.log
 .DS_Store
 Thumbs.db

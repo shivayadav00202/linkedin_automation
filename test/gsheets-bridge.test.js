@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import {
   extractSpreadsheetId,
   extractSheetGid,
@@ -10,6 +14,11 @@ import {
   syncResultsToGoogleSheet,
   escapeCellValue,
   formatGsheetsError,
+  sanitizeSheetCellValue,
+  resolveServiceAccountCredentials,
+  getServiceAccountStatus,
+  createServiceAccountJwt,
+  clearServiceAccountTokenCache,
 } from '../src/gsheets-bridge.js';
 
 test('extractSpreadsheetId parses standard Google Sheets URLs and bare IDs', () => {
@@ -426,6 +435,182 @@ test('syncResultsToGoogleSheet marks synced rows incrementally so retries skip a
       stderr: 'Error: permission denied\nUsage:\n  gsheets readonly read-all [flags]',
     }),
     'Error: permission denied',
+  );
+  assert.match(
+    formatGsheetsError({
+      stderr:
+        "Error: no credentials found: run 'gsheets auth login' to log in, or set GCLI_ACCESS_TOKEN\nUsage:\n  gsheets mutate write",
+    }),
+    /Google Sheets write login is missing on this server.*service-account\.json/i,
+  );
+});
+
+test('Service Account credentials resolve from JSON/file/base64 safely and never leak private key in status', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'li-sa-creds-'));
+  try {
+    const { privateKey } = crypto.generateKeyPairSync('rsa', {
+      modulusLength: 2048,
+      publicKeyEncoding: { type: 'spki', format: 'pem' },
+      privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+    });
+    const saObj = {
+      type: 'service_account',
+      client_email: 'sheets-bot@demo-project.iam.gserviceaccount.com',
+      private_key: privateKey,
+    };
+    const keyPath = path.join(tmpDir, 'service-account.json');
+    await fs.writeFile(keyPath, JSON.stringify(saObj), 'utf8');
+
+    // Auto-discovery from cwd service-account.json
+    const discovered = resolveServiceAccountCredentials({ env: {}, cwd: tmpDir, autoDiscover: true });
+    assert.equal(discovered.client_email, saObj.client_email);
+
+    // Explicit env file + status (only public email exposed)
+    const status = getServiceAccountStatus({
+      env: { GOOGLE_SERVICE_ACCOUNT_FILE: keyPath },
+      cwd: tmpDir,
+      autoDiscover: false,
+    });
+    assert.equal(status.configured, true);
+    assert.equal(status.mode, 'service-account');
+    assert.equal(status.clientEmail, saObj.client_email);
+    assert.equal('private_key' in status, false);
+
+    // Base64 GOOGLE_SERVICE_ACCOUNT_JSON
+    const b64 = Buffer.from(JSON.stringify(saObj), 'utf8').toString('base64');
+    const fromB64 = resolveServiceAccountCredentials({
+      env: { GOOGLE_SERVICE_ACCOUNT_JSON: b64 },
+      autoDiscover: false,
+    });
+    assert.equal(fromB64.client_email, saObj.client_email);
+
+    // Broken JSON reports clean error on status without throwing
+    const badStatus = getServiceAccountStatus({
+      env: { GOOGLE_SERVICE_ACCOUNT_JSON: '{"client_email":"only@example.com"}' },
+      autoDiscover: false,
+    });
+    assert.equal(badStatus.configured, false);
+    assert.match(badStatus.error, /missing required "client_email" or "private_key"/i);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Service Account signed RS256 JWT reads sheets, batch-updates without CLI comma escapes, and surfaces 403 share guidance', async () => {
+  clearServiceAccountTokenCache();
+  const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
+    modulusLength: 2048,
+    publicKeyEncoding: { type: 'spki', format: 'pem' },
+    privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+  });
+  const creds = {
+    client_email: 'outreach-sync@demo-project.iam.gserviceaccount.com',
+    private_key: privateKey,
+    token_uri: 'https://oauth2.googleapis.com/token',
+  };
+
+  // Verify RS256 JWT signature cryptographically
+  const jwt = createServiceAccountJwt(creds, { nowSec: 1_700_000_000 });
+  const [headerB64, payloadB64, sigB64] = jwt.split('.');
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  assert.equal(verifier.verify(publicKey, Buffer.from(sigB64, 'base64url')), true);
+  assert.equal(sanitizeSheetCellValue('Sent, with note (190 chars)'), 'Sent, with note (190 chars)');
+  assert.equal(sanitizeSheetCellValue('=HYPERLINK("bad")'), '\'=HYPERLINK("bad")');
+
+  let tokenCalls = 0;
+  let batchUpdateBody = null;
+  const mockFetch = async (url, init = {}) => {
+    if (String(url).includes('oauth2.googleapis.com/token')) {
+      tokenCalls += 1;
+      const bodyParams = new URLSearchParams(init.body);
+      assert.equal(bodyParams.get('grant_type'), 'urn:ietf:params:oauth:grant-type:jwt-bearer');
+      return new Response(JSON.stringify({ access_token: 'mock-sa-token', expires_in: 3600 }), {
+        status: 200,
+      });
+    }
+    assert.equal(init.headers?.Authorization, 'Bearer mock-sa-token');
+    if (String(url).includes('fields=properties.title')) {
+      return new Response(
+        JSON.stringify({
+          properties: { title: 'Manager Workbook' },
+          sheets: [
+            { properties: { sheetId: 0, title: 'Summary' } },
+            { properties: { sheetId: 77, title: 'Prospects' } },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (String(url).includes('/values/')) {
+      return new Response(
+        JSON.stringify({
+          values: [
+            ['Name', 'LinkedIn Profile URL', 'Connection Status', 'Personalized Message', 'Notes'],
+            ['Alice', 'https://www.linkedin.com/in/alice-sa/', 'Not Connected', 'Hi Alice!', ''],
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+    if (String(url).includes('/values:batchUpdate')) {
+      batchUpdateBody = JSON.parse(init.body);
+      return new Response(JSON.stringify({ totalUpdatedCells: batchUpdateBody.data.length }), {
+        status: 200,
+      });
+    }
+    return new Response('Not Found', { status: 404 });
+  };
+
+  const loaded = await loadGoogleSheet(
+    'https://docs.google.com/spreadsheets/d/1ServiceAccountSheet123456789/edit#gid=77',
+    { serviceAccount: creds, fetchImpl: mockFetch, retryBaseMs: 5 },
+  );
+  assert.equal(loaded.source, 'service-account');
+  assert.equal(loaded.sheetTitle, 'Prospects');
+  assert.equal(loaded.rows[0].Name, 'Alice');
+
+  const results = [
+    {
+      rowNumber: 2,
+      newStatus: 'Pending',
+      requestStatus: 'Sent',
+      note: 'Sent, confirmed',
+    },
+  ];
+  const synced = await syncResultsToGoogleSheet({
+    spreadsheetId: loaded.spreadsheetId,
+    sheetTitle: loaded.sheetTitle,
+    headers: loaded.headers,
+    results,
+    serviceAccount: creds,
+    fetchImpl: mockFetch,
+    retryBaseMs: 5,
+  });
+  assert.equal(tokenCalls, 1, 'Access token should be cached across read and write');
+  assert.equal(synced.updatedCells, 2);
+  assert.equal(results[0].sheetSynced, true);
+  assert.deepEqual(batchUpdateBody, {
+    valueInputOption: 'USER_ENTERED',
+    data: [
+      { range: "'Prospects'!C2", values: [['Pending']] },
+      { range: "'Prospects'!E2", values: [['Sent, confirmed']] },
+    ],
+  });
+
+  // 403 permission denied guides user to share Sheet with the Service Account email
+  await assert.rejects(
+    loadGoogleSheet('1ServiceAccountSheet123456789', {
+      serviceAccount: creds,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ error: { message: 'The caller does not have permission' } }),
+          { status: 403 },
+        ),
+      retryBaseMs: 5,
+    }),
+    /Share, and add outreach-sync@demo-project\.iam\.gserviceaccount\.com as Editor/i,
   );
 });
 

@@ -1,4 +1,4 @@
-import { useRef } from 'react';
+import { useRef, useState } from 'react';
 
 export function SheetLoaderCard({
   sheetUrl,
@@ -8,10 +8,23 @@ export function SheetLoaderCard({
   loading,
   isRunning = false,
   sheet,
+  sheetSync = null,
   banner,
 }) {
   const fileInputRef = useRef(null);
+  const [copiedEmail, setCopiedEmail] = useState(false);
   const preview = sheet?.preview;
+
+  const handleCopyEmail = async () => {
+    if (!sheetSync?.clientEmail) return;
+    try {
+      await navigator.clipboard?.writeText(sheetSync.clientEmail);
+      setCopiedEmail(true);
+      setTimeout(() => setCopiedEmail(false), 2000);
+    } catch {
+      // Ignore clipboard permission denial
+    }
+  };
 
   const handleSubmit = (e) => {
     e.preventDefault();
@@ -97,6 +110,30 @@ export function SheetLoaderCard({
           {sheet.readOnly && (
             <span className="badge">Read-only preview (file untouched)</span>
           )}
+        </div>
+      )}
+
+      {sheetSync?.configured && (
+        <div className="sync-hint-row">
+          <span className="badge ok">Auto-sync ready</span>
+          <span>
+            Share your Google Sheet as <strong>Editor</strong> with{' '}
+            <code>{sheetSync.clientEmail}</code>
+          </span>
+          <button type="button" className="btn-secondary btn-sm" onClick={handleCopyEmail}>
+            {copiedEmail ? 'Copied!' : 'Copy email'}
+          </button>
+        </div>
+      )}
+
+      {!sheetSync?.configured && sheet?.spreadsheetId && (
+        <div className="sync-hint-row">
+          <span className="badge warn">Sync key not set</span>
+          <span>
+            {sheetSync?.error
+              ? `Service Account error: ${sheetSync.error}`
+              : 'Drop service-account.json in the project folder for permanent Google Sheet sync, or click Download CSV after a run.'}
+          </span>
         </div>
       )}
 

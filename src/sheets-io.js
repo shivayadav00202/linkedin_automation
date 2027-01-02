@@ -365,3 +365,50 @@ export async function recordOutreachHistory(historyPath, entries = []) {
   return history;
 }
 
+function escapeCsvCell(value) {
+  let str = String(value ?? '').replace(/\r?\n/g, ' ');
+  if (/^[=+\-@\t\r]/.test(str)) {
+    str = `'${str}`;
+  }
+  if (/[",\n\r]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+/**
+ * Serialize processed run results to a formula-safe RFC-4180 CSV string for one-click download.
+ * @param {Array<Record<string, unknown>>} results
+ */
+export function serializeResultsToCsv(results = []) {
+  const headers = [
+    'Row',
+    'Name',
+    'Company',
+    'Title',
+    'Profile URL',
+    'Connection Status',
+    'Request Status',
+    'Follow-Up Status',
+    'Note',
+    'Updated At',
+  ];
+  const lines = [headers.map(escapeCsvCell).join(',')];
+  for (const r of results) {
+    const row = [
+      r?.rowNumber ?? '',
+      r?.name ?? '',
+      r?.company ?? '',
+      r?.title ?? '',
+      r?.profileUrl ?? '',
+      r?.newStatus ?? '',
+      r?.requestStatus ?? '',
+      r?.followUpStatus ?? '',
+      r?.note ?? '',
+      r?.updatedAt ?? '',
+    ];
+    lines.push(row.map(escapeCsvCell).join(','));
+  }
+  return `${lines.join('\r\n')}\r\n`;
+}
+

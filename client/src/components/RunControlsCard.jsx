@@ -8,6 +8,7 @@ export function RunControlsCard({
   manualReview = null,
   runSummary = null,
   hasRows,
+  hasResults = false,
   canSync,
   syncing,
   onStartRun,
@@ -250,6 +251,16 @@ export function RunControlsCard({
             >
               {syncing ? 'Updating...' : 'Update Google Sheet'}
             </button>
+          )}
+
+          {!isRunning && hasResults && (
+            <a
+              className="btn-secondary"
+              href="/api/results/export-csv"
+              download="linkedin-outreach-results.csv"
+            >
+              Download CSV
+            </a>
           )}
         </div>
       </div>

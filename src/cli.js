@@ -3,6 +3,7 @@ import path from 'node:path';
 import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { stdin as inputStream, stdout as outputStream } from 'node:process';
+import { loadLocalEnvFile } from './env.js';
 import { DEFAULT_CONFIG } from './config.js';
 import { loadInputSource, loadOutreachHistory } from './sheets-io.js';
 import { summarizeValidationReport, validateAndDedupeRows } from './validation.js';
@@ -345,6 +346,7 @@ const isMainModule =
   process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isMainModule) {
+  loadLocalEnvFile();
   runCli(process.argv.slice(2))
     .then(({ exitCode }) => {
       if (exitCode) process.exitCode = exitCode;

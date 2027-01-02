@@ -1,12 +1,15 @@
 import http from 'node:http';
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { loadLocalEnvFile } from './env.js';
 import { DEFAULT_CONFIG } from './config.js';
 import { summarizeValidationReport, validateAndDedupeRows } from './validation.js';
-import { parseCsvTable, loadOutreachHistory } from './sheets-io.js';
+import { parseCsvTable, loadOutreachHistory, serializeResultsToCsv } from './sheets-io.js';
 import { parseXlsxBuffer } from './xlsx-reader.js';
 import {
+  getServiceAccountStatus,
   loadGoogleSheet,
   resolveTargetStatusForSheet,
   syncResultsToGoogleSheet,
@@ -169,6 +172,8 @@ export function createAppServer({
   googleSheetLoader = loadGoogleSheet,
   googleRowSyncer = syncSingleRowToGoogleSheet,
   googleSheetSyncer = syncResultsToGoogleSheet,
+  sheetSyncStatus = () => getServiceAccountStatus(),
+  dashboardPassword = process.env.DASHBOARD_PASSWORD || '',
   runsDir = DEFAULT_CONFIG.runsDir,
 } = {}) {
   const state = {
@@ -221,11 +226,37 @@ export function createAppServer({
     }
   }
 
+  const isAuthorized = (req) => {
+    if (!dashboardPassword) return true;
+    const auth = String(req.headers?.authorization || '');
+    if (!auth.startsWith('Basic ')) return false;
+    let decoded = '';
+    try {
+      decoded = Buffer.from(auth.slice(6).trim(), 'base64').toString('utf8');
+    } catch {
+      return false;
+    }
+    const colonIdx = decoded.indexOf(':');
+    if (colonIdx === -1) return false;
+    const actual = Buffer.from(decoded.slice(colonIdx + 1), 'utf8');
+    const expected = Buffer.from(dashboardPassword, 'utf8');
+    return actual.length === expected.length && crypto.timingSafeEqual(actual, expected);
+  };
+
   const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url || '/', `http://127.0.0.1:${port}`);
-  const pathname = reqUrl.pathname;
+    const pathname = reqUrl.pathname;
 
   try {
+    if (!isAuthorized(req)) {
+      res.writeHead(401, {
+        'WWW-Authenticate': 'Basic realm="LinkedIn Connection Manager"',
+        'Content-Type': 'text/plain; charset=utf-8',
+      });
+      res.end('Authentication required');
+      return;
+    }
+
     if (req.method === 'GET' && !pathname.startsWith('/api/')) {
       if (await tryServeStatic(pathname, res)) return;
       if (await tryServeStatic('/index.html', res)) return;
@@ -259,8 +290,33 @@ export function createAppServer({
         activeRowNumber: state.activeRowNumber,
         waitMessage: state.waitMessage,
         sheet: state.sheet,
+        sheetSync: sheetSyncStatus(),
         lastRun: state.lastRun,
       });
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/results/export-csv') {
+      let rowsToExport = state.lastRun?.results || [];
+      if (!rowsToExport.length) {
+        try {
+          const diskRaw = await fs.readFile(path.join(runsDir, 'latest-results.json'), 'utf8');
+          const parsed = JSON.parse(diskRaw);
+          if (Array.isArray(parsed?.results)) rowsToExport = parsed.results;
+        } catch {
+          // No saved run on disk yet
+        }
+      }
+      if (!rowsToExport.length) {
+        sendJson(res, 404, { error: 'No run results available to export yet.' });
+        return;
+      }
+      const csvBody = serializeResultsToCsv(rowsToExport);
+      res.writeHead(200, {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': 'attachment; filename="linkedin-outreach-results.csv"',
+      });
+      res.end(csvBody);
       return;
     }
 
@@ -736,6 +792,13 @@ export function createAppServer({
         sendJson(res, 400, { error: 'No run results available to sync yet.' });
         return;
       }
+      if (state.lastRun.dryRun) {
+        sendJson(res, 400, {
+          error:
+            'Preview runs do not update Google Sheets. Switch Mode to "Send invites (Live)" to send and sync.',
+        });
+        return;
+      }
       const syncOutcome = await googleSheetSyncer({
         spreadsheetId: state.sheet.spreadsheetId,
         sheetTitle: state.sheet.sheetTitle,
@@ -766,9 +829,15 @@ const isMainModule =
   process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isMainModule) {
-  const server = createAppServer({ port: PORT });
-  server.listen(PORT, '127.0.0.1', () => {
-    console.log(`\nLinkedIn Outreach UI running at http://127.0.0.1:${PORT}\n`);
+  loadLocalEnvFile();
+  const listenPort = Number(process.env.PORT || PORT);
+  const listenHost = String(process.env.HOST || '127.0.0.1').trim() || '127.0.0.1';
+  const server = createAppServer({
+    port: listenPort,
+    dashboardPassword: process.env.DASHBOARD_PASSWORD || '',
+  });
+  server.listen(listenPort, listenHost, () => {
+    console.log(`\nLinkedIn Outreach UI running at http://${listenHost}:${listenPort}\n`);
   });
 }
 

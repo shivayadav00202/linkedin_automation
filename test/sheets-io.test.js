@@ -3,7 +3,14 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { parseCsv, parseCsvTable, loadInputSource, loadInputRows, writeRunArtifacts } from '../src/sheets-io.js';
+import {
+  parseCsv,
+  parseCsvTable,
+  loadInputSource,
+  loadInputRows,
+  writeRunArtifacts,
+  serializeResultsToCsv,
+} from '../src/sheets-io.js';
 import { buildSampleProspectWorkbook } from './fixtures/sample-workbook.js';
 
 test('parseCsv handles quoted fields with commas, escaped quotes, and multiline notes', () => {
@@ -85,5 +92,28 @@ test('parseCsvTable detects offset Row-7 headers with leading blank column A', (
   const bomTable = parseCsvTable(bomCsv);
   assert.equal(bomTable.headers[0], 'Person');
   assert.equal(bomTable.rows[0].Person, 'Alex');
+});
+
+test('serializeResultsToCsv outputs quoted RFC-4180 CSV with formula-injection neutralization', () => {
+  const csv = serializeResultsToCsv([
+    {
+      rowNumber: 8,
+      name: 'Alice, Jr.',
+      company: 'Acme "Tech"',
+      title: 'Head of Talent',
+      profileUrl: 'https://www.linkedin.com/in/alice/',
+      newStatus: 'Pending',
+      requestStatus: 'Sent',
+      followUpStatus: 'Not Required',
+      note: '=SUM(1,2)',
+      updatedAt: '2027-01-01T20:18:52.458Z',
+    },
+  ]);
+
+  const lines = csv.trim().split('\r\n');
+  assert.equal(lines.length, 2);
+  assert.match(lines[0], /^Row,Name,Company,Title,Profile URL,/);
+  assert.match(lines[1], /^8,"Alice, Jr\.","Acme ""Tech""",Head of Talent,/);
+  assert.match(lines[1], /"'=SUM\(1,2\)"/);
 });
 
